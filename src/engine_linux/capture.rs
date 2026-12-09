@@ -87,7 +87,7 @@ impl ScreenCapture {
                 })
                 .build(),
         );
-        log_errors(&pipeline);
+        log_errors(&pipeline, "Captura de pantalla");
         pipeline.set_state(gst::State::Playing).context("la captura de pantalla no arranca")?;
         log::info!("Captura de pantalla: nodo PipeWire {node} → {width}×{height}");
         Ok(Self { pipeline, latest, frames, _session: session, _fd: fd })
@@ -148,13 +148,15 @@ fn token_path() -> PathBuf {
     config.parent().map(|dir| dir.join("screencast-token")).unwrap_or_else(|| PathBuf::from("screencast-token"))
 }
 
-fn log_errors(pipeline: &gst::Pipeline) {
+/// Registra los errores del pipeline hasta que se para (`label` lo identifica).
+pub(super) fn log_errors(pipeline: &gst::Pipeline, label: impl Into<String>) {
+    let label = label.into();
     let Some(bus) = pipeline.bus() else { return };
     let _ = std::thread::Builder::new().name("joelive-capture-bus".into()).spawn(move || {
         use gst::MessageView;
         for msg in bus.iter_timed(gst::ClockTime::NONE) {
             match msg.view() {
-                MessageView::Error(e) => log::error!("Captura de pantalla: {} ({:?})", e.error(), e.debug()),
+                MessageView::Error(e) => log::error!("{label}: {} ({:?})", e.error(), e.debug()),
                 MessageView::StateChanged(change) if change.current() == gst::State::Null => {
                     if change.src().is_some_and(|s| s.type_() == gst::Pipeline::static_type()) {
                         break;

@@ -11,7 +11,8 @@
 //! Broadcasting.
 
 use super::audio::Mixer;
-use super::capture::ScreenCapture;
+use super::camera::CameraCapture;
+use super::capture::{Frame, ScreenCapture};
 use super::devices::AudioCapture;
 use super::compositor;
 use super::gpu_compositor::GpuCompositor;
@@ -27,6 +28,7 @@ use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKin
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -161,6 +163,21 @@ struct Screen {
 }
 
 /// Micro y audio del sistema abiertos (el micro, con el dispositivo pedido).
+/// Una cámara de la escena: abriéndose (en otro hilo), abierta o sin poder abrirse.
+enum CameraSlot {
+    Opening,
+    Open(Arc<CameraCapture>),
+    Failed,
+}
+
+/// Lo último de cada captura, para componer un fotograma.
+#[derive(Default)]
+pub struct Frames {
+    pub screen: Option<Frame>,
+    /// Por id de cámara (ruta del dispositivo; vacío = la primera).
+    pub cameras: HashMap<String, Frame>,
+}
+
 #[derive(Default)]
 struct AudioSessions {
     mic: Option<(Option<String>, AudioCapture)>,
@@ -189,6 +206,7 @@ struct Inner {
     render_fps_x100: AtomicU32,
     frames_lagged: AtomicU64,
     screen: Mutex<Screen>,
+    cameras: Mutex<HashMap<String, CameraSlot>>,
     audio: Mutex<AudioSessions>,
     /// Con qué se compone (lo actualiza el hilo de render).
     renderer: Mutex<Renderer>,
@@ -223,6 +241,7 @@ impl Engine {
             render_fps_x100: AtomicU32::new(0),
             frames_lagged: AtomicU64::new(0),
             screen: Mutex::default(),
+            cameras: Mutex::default(),
             audio: Mutex::default(),
             renderer: Mutex::default(),
             preview_seen_ns: AtomicU64::new(0),
@@ -270,6 +289,68 @@ impl Engine {
         }
         self.inner.screen.lock().failed = false;
         self.sync_screen();
+        self.inner.cameras.lock().retain(|_, slot| !matches!(slot, CameraSlot::Failed));
+        self.sync_cameras();
+    }
+
+    /// Abre las cámaras que se ven (en la escena o en la que sale de una
+    /// transición) y cierra las demás. Abrir una cámara tarda: otro hilo.
+    fn sync_cameras(&self) {
+        let scene = self.inner.scene.lock().clone();
+        let from = self.inner.active_transition.lock().as_ref().map(|t| t.from.clone());
+        let wanted: std::collections::HashSet<String> = std::iter::once(&scene)
+            .chain(from.as_ref())
+            .flat_map(|scene| scene.sources.iter())
+            .filter(|s| s.visible)
+            .filter_map(|s| match &s.kind {
+                SourceKind::Camera { device_id } => Some(device_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut cameras = self.inner.cameras.lock();
+        cameras.retain(|id, _| {
+            let keep = wanted.contains(id);
+            if !keep {
+                log::info!("Cámara {id:?} fuera de la escena: se cierra");
+            }
+            keep
+        });
+        for id in wanted {
+            if cameras.contains_key(&id) {
+                continue;
+            }
+            cameras.insert(id.clone(), CameraSlot::Opening);
+            let inner = Arc::downgrade(&self.inner);
+            let opening = id.clone();
+            let spawned = std::thread::Builder::new().name("joelive-camera-open".into()).spawn(move || {
+                let id = opening;
+                // Sin dispositivo elegido, la primera cámara en color.
+                let cameras = super::camera::list();
+                let device = cameras.iter().find(|c| id.is_empty() || c.path == id);
+                let result = match device {
+                    Some(c) => CameraCapture::start(&c.path, c.mode.as_deref()),
+                    // No está en la lista (otro tipo de dispositivo): se intenta igual.
+                    None if !id.is_empty() => CameraCapture::start(&id, None),
+                    None => Err(anyhow::anyhow!("no hay cámaras")),
+                };
+                let Some(inner) = inner.upgrade() else { return };
+                let mut cameras = inner.cameras.lock();
+                // Si mientras tanto salió de la escena, se descarta.
+                if let Some(slot) = cameras.get_mut(&id).filter(|s| matches!(s, CameraSlot::Opening)) {
+                    *slot = match result {
+                        Ok(capture) => CameraSlot::Open(Arc::new(capture)),
+                        Err(e) => {
+                            log::warn!("Sin cámara {id:?}: {e:#}");
+                            CameraSlot::Failed
+                        }
+                    };
+                }
+            });
+            if let Err(e) = spawned {
+                log::error!("No se pudo abrir la cámara: {e}");
+                cameras.insert(id, CameraSlot::Failed);
+            }
+        }
     }
 
     /// Abre la captura de pantalla si la escena tiene una fuente de pantalla
@@ -392,12 +473,18 @@ impl Engine {
 
     pub fn check_audio_devices(&self) {}
 
-    /// Los colores siempre tienen imagen; la pantalla, cuando ya llegan fotogramas.
+    /// Los colores siempre tienen imagen; la pantalla y las cámaras, cuando ya
+    /// llegan fotogramas.
     pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
         let screen_ok = self.inner.screen.lock().capture.as_ref().is_some_and(|c| c.frames.load(Ordering::Relaxed) > 0);
+        let cameras = self.inner.cameras.lock();
         let health = |kind: &SourceKind| match kind {
             SourceKind::Color { .. } => FrameHealth::Ok,
             SourceKind::Display { .. } | SourceKind::Window { .. } if screen_ok => FrameHealth::Ok,
+            SourceKind::Camera { device_id } => match cameras.get(device_id) {
+                Some(CameraSlot::Open(c)) if c.frames.load(Ordering::Relaxed) > 0 => FrameHealth::Ok,
+                _ => FrameHealth::Missing,
+            },
             _ => FrameHealth::Missing,
         };
         scene.sources.iter().map(|s| (s.id, health(&s.kind))).collect()
@@ -599,7 +686,19 @@ impl Engine {
                 let fps = video.fps.max(1);
                 let (_, _, next) = super::sys::video_ticks(Instant::now(), fps);
                 let scene = inner.scene.lock().clone();
-                let screen = inner.screen.lock().capture.as_ref().and_then(|c| c.latest());
+                let frames = Frames {
+                    screen: inner.screen.lock().capture.as_ref().and_then(|c| c.latest()),
+                    cameras: inner
+                        .cameras
+                        .lock()
+                        .iter()
+                        .filter_map(|(id, slot)| match slot {
+                            CameraSlot::Open(c) => Some((id.clone(), c.latest()?)),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                let screen = frames.screen.as_ref();
                 if !gpu_tried && std::env::var_os("JOELIVE_CPU_COMPOSITOR").is_some() {
                     log::info!("JOELIVE_CPU_COMPOSITOR: se compone en la CPU");
                     gpu_tried = true;
@@ -620,7 +719,7 @@ impl Engine {
                 let transition = inner.transition_progress();
                 let from = transition.as_ref().map(|(from, t, kind)| (&**from, *t, *kind));
                 let composed =
-                    gpu.as_mut().map(|g| g.compose(&scene, from, Canvas::Main, video.width, video.height, screen.as_ref()));
+                    gpu.as_mut().map(|g| g.compose(&scene, from, Canvas::Main, video.width, video.height, &frames));
                 let frame = match composed {
                     Some(Ok(frame)) => {
                         gpu_errors = 0;
@@ -638,7 +737,7 @@ impl Engine {
                                 *inner.renderer.lock() = Renderer::Failed;
                             }
                         }
-                        compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen.as_ref())
+                        compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen)
                     }
                 };
 
@@ -816,6 +915,7 @@ impl Engine {
         self.stop_record();
         self.inner.running.store(false, Ordering::Release);
         self.inner.screen.lock().capture = None;
+        self.inner.cameras.lock().clear();
         *self.inner.audio.lock() = AudioSessions::default();
         self.inner.mixer.shutdown();
     }

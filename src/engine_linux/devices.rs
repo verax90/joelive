@@ -3,7 +3,7 @@
 //! En Linux la pantalla se elige en el diálogo del portal (ver `capture.rs`).
 //! Micrófonos y audio del sistema llegan de PipeWire por GStreamer: la lista
 //! sale del monitor de dispositivos y el id de cada micro es su `node.name`
-//! (estable entre reinicios). Las cámaras, más adelante.
+//! (estable entre reinicios). Las cámaras están en `camera.rs`.
 
 use super::audio::AudioInput;
 use anyhow::{Context, Result, anyhow};
@@ -66,8 +66,9 @@ pub fn main_display_id() -> u32 {
     0
 }
 
+/// Cámaras en color (V4L2). El id es la ruta del dispositivo.
 pub fn list_cameras() -> Vec<DeviceInfo> {
-    Vec::new()
+    super::camera::list().into_iter().map(|c| DeviceInfo { id: c.path, name: c.name }).collect()
 }
 
 /// Micrófonos (fuentes de audio de PipeWire que no son monitores de una salida).
