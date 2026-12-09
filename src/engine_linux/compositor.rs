@@ -6,9 +6,9 @@
 use super::capture::Frame;
 use crate::config::{Canvas, Countdown, Layout, Scene, SourceKind};
 
-/// Tamaño en píxeles de una imagen. Pendiente de decodificar imágenes en Linux.
-pub fn image_size(_path: &str) -> Option<(f32, f32)> {
-    None
+/// Tamaño en píxeles de una imagen (sólo lee la cabecera).
+pub fn image_size(path: &str) -> Option<(f32, f32)> {
+    image::image_dimensions(path).ok().map(|(w, h)| (w as f32, h as f32))
 }
 
 /// Tamaño de la tarjeta más grande de una cuenta atrás. Pendiente del texto en Linux.

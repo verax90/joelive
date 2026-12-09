@@ -42,8 +42,9 @@ pub struct VideoEncoder {
     src: gst_app::AppSrc,
     appsink: gst_app::AppSink,
     keyframe_now: AtomicBool,
-    /// Hasta aquí (ns de emisión) no se fuerza ningún keyframe: ver `push_bgra`.
-    first_gop_ns: u64,
+    /// Fotogramas del primer GOP (en él no se fuerza ningún keyframe: ver `push_bgra`).
+    gop_frames: u64,
+    pushed: AtomicU64,
     /// Qué codificador se usa, para el log y la barra de estado.
     pub label: &'static str,
     pub frames_encoded: Arc<AtomicU64>,
@@ -146,13 +147,13 @@ impl VideoEncoder {
         watch_errors(&pipeline);
         pipeline.set_state(gst::State::Playing).context("el pipeline de vídeo no arranca")?;
         log::info!("Codificador: {label} · {w}×{h}@{fps} · {kbps} kbps CBR · GOP {gop}");
-        let first_gop_ns = u64::from(gop) * 1_000_000_000 / u64::from(fps);
         Ok(Arc::new(Self {
             pipeline,
             src,
             appsink,
             keyframe_now: AtomicBool::new(false),
-            first_gop_ns,
+            gop_frames: u64::from(gop),
+            pushed: AtomicU64::new(0),
             label,
             frames_encoded,
         }))
@@ -162,10 +163,11 @@ impl VideoEncoder {
     /// de la emisión. Nunca bloquea: si la GPU va atrasada, appsrc descarta.
     pub fn push_bgra(&self, bgra: Vec<u8>, pts_ns: u64, duration_ns: u64) {
         // El driver iHD de Intel (26.4) falla con «vaEndPicture: internal encoding
-        // error» si se fuerza un IDR durante el primer GOP, y el pipeline se para.
-        // La petición espera hasta entonces: el destino arranca en el siguiente
-        // keyframe, que es lo que hace igualmente al conectarse.
-        if pts_ns >= self.first_gop_ns && self.keyframe_now.swap(false, Ordering::AcqRel) {
+        // error» si se fuerza un IDR durante el primer GOP (cuenta en fotogramas,
+        // no en tiempo), y el pipeline se para. La petición espera hasta entonces:
+        // el destino arranca en el siguiente keyframe, como al conectarse.
+        let pushed = self.pushed.fetch_add(1, Ordering::Relaxed);
+        if pushed >= self.gop_frames && self.keyframe_now.swap(false, Ordering::AcqRel) {
             // Hacia arriba desde el final: lo atiende el codificador en el siguiente frame.
             let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
             if !self.appsink.send_event(event) {

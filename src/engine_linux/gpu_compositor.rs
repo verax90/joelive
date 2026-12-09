@@ -1,0 +1,642 @@
+//! Compositor del lienzo en la GPU (wgpu sobre Vulkan), fase 4.
+//!
+//! Cada fuente es un rectángulo con textura: los colores usan una textura
+//! blanca de 1×1 teñida; la pantalla, el último fotograma de la captura; las
+//! imágenes y los textos se rasterizan una vez (con `image` y cosmic-text) y se
+//! guardan como texturas. Todo va en alfa premultiplicado. Como en Midulive,
+//! cada fuente se encaja en su rectángulo sin deformarse (`contain`) y el
+//! recorte elige qué parte de la textura se muestrea (`Crop::uv`).
+//!
+//! El lienzo se compone en una textura BGRA y se lee de vuelta para el
+//! codificador y el preview. En una gráfica integrada la memoria es la misma,
+//! así que la lectura cuesta poco; el siguiente paso es darle al codificador
+//! la textura sin copiarla (DMA-BUF).
+
+use super::capture::Frame;
+use crate::config::{Canvas, Scene, SourceKind, contain};
+use anyhow::{Context, Result, anyhow};
+use std::collections::HashMap;
+
+const SHADER: &str = r#"
+struct U { dst: vec4<f32>, uv: vec4<f32>, color: vec4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+@group(1) @binding(0) var t: texture_2d<f32>;
+@group(1) @binding(1) var s: sampler;
+
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    var corners = array<vec2<f32>, 6>(
+        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
+    );
+    let c = corners[i];
+    var o: V;
+    o.pos = vec4(mix(u.dst.x, u.dst.z, c.x), mix(u.dst.y, u.dst.w, c.y), 0.0, 1.0);
+    o.uv = vec2(mix(u.uv.x, u.uv.z, c.x), mix(u.uv.y, u.uv.w, c.y));
+    return o;
+}
+
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    return textureSample(t, s, v.uv) * u.color;
+}
+"#;
+
+/// Uniformes de un rectángulo: destino en NDC, región de la textura y tinte
+/// (premultiplicado). Cada uno ocupa un hueco alineado del búfer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Quad {
+    dst: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+}
+
+impl Quad {
+    fn bytes(&self) -> Vec<u8> {
+        self.dst.iter().chain(&self.uv).chain(&self.color).flat_map(|v| v.to_le_bytes()).collect()
+    }
+}
+
+struct Tex {
+    texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+/// Qué textura usa cada rectángulo (se resuelve después de preparar todas).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TexKey {
+    White,
+    Screen,
+    Image(String),
+    Text(String, u32, u32),
+}
+
+struct Target {
+    view: wgpu::TextureView,
+    texture: wgpu::Texture,
+    readback: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded_row: u32,
+}
+
+pub struct GpuCompositor {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    texture_layout: wgpu::BindGroupLayout,
+    uniform_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_stride: u64,
+    uniforms: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
+    target: Option<Target>,
+    textures: HashMap<TexKey, Option<Tex>>,
+    fonts: Option<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
+    /// Nombre de la GPU, para la barra de estado y el log.
+    pub adapter: String,
+    /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
+    timings: Option<Timings>,
+}
+
+#[derive(Default)]
+struct Timings {
+    frames: u32,
+    prepare: std::time::Duration,
+    gpu_wait: std::time::Duration,
+    copy_out: std::time::Duration,
+    since: Option<std::time::Instant>,
+}
+
+impl Timings {
+    fn report(&mut self) {
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        self.frames += 1;
+        if since.elapsed() >= std::time::Duration::from_secs(1) {
+            let n = self.frames.max(1);
+            log::info!(
+                "GPU por fotograma: preparar {:.2} ms · esperar a la GPU {:.2} ms · copiar {:.2} ms ({n} fotogramas)",
+                self.prepare.as_secs_f64() * 1000.0 / f64::from(n),
+                self.gpu_wait.as_secs_f64() * 1000.0 / f64::from(n),
+                self.copy_out.as_secs_f64() * 1000.0 / f64::from(n),
+            );
+            *self = Timings::default();
+        }
+    }
+}
+
+impl GpuCompositor {
+    pub fn new() -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        });
+        let adapter = futures_lite::future::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| anyhow!("no hay GPU con Vulkan: {e}"))?;
+        let info = adapter.get_info();
+        let (device, queue) = futures_lite::future::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("joelive-compositor"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        }))
+        .context("no se pudo abrir la GPU")?;
+        let uniform_stride =
+            (std::mem::size_of::<Quad>() as u64).next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment));
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("joelive-compositor"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("quad"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Quad>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("joelive-compositor"),
+            bind_group_layouts: &[Some(&uniform_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("joelive-compositor"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("joelive-linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let mut compositor = Self {
+            device,
+            queue,
+            pipeline,
+            texture_layout,
+            uniform_layout,
+            sampler,
+            uniform_stride,
+            uniforms: None,
+            target: None,
+            textures: HashMap::new(),
+            fonts: None,
+            adapter: info.name.clone(),
+            timings: std::env::var_os("JOELIVE_TIMINGS").map(|_| Timings::default()),
+        };
+        let white = compositor.upload(1, 1, wgpu::TextureFormat::Rgba8Unorm, &[255, 255, 255, 255]);
+        compositor.textures.insert(TexKey::White, Some(white));
+        log::info!("Compositor en la GPU: {} ({:?})", info.name, info.backend);
+        Ok(compositor)
+    }
+
+    fn upload(&self, width: u32, height: u32, format: wgpu::TextureFormat, data: &[u8]) -> Tex {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("joelive-source"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let tex = self.wrap(texture, width, height);
+        self.write(&tex, data);
+        tex
+    }
+
+    fn wrap(&self, texture: wgpu::Texture, width: u32, height: u32) -> Tex {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("joelive-source"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        Tex { texture, bind, width, height }
+    }
+
+    fn write(&self, tex: &Tex, data: &[u8]) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(tex.width * 4), rows_per_image: Some(tex.height) },
+            wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
+        );
+    }
+
+    fn ensure_target(&mut self, width: u32, height: u32) {
+        if self.target.as_ref().is_some_and(|t| (t.width, t.height) == (width, height)) {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("joelive-canvas"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("joelive-readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        self.target = Some(Target { view, texture, readback, width, height, padded_row });
+    }
+
+    /// Búfer de uniformes con sitio para `count` rectángulos.
+    fn ensure_uniforms(&mut self, count: u64) {
+        let size = self.uniform_stride * count.max(8);
+        if self.uniforms.as_ref().is_some_and(|(_, _, cap)| *cap >= size) {
+            return;
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("joelive-quads"),
+            size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("joelive-quads"),
+            layout: &self.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<Quad>() as u64),
+                }),
+            }],
+        });
+        self.uniforms = Some((buffer, bind, size));
+    }
+
+    /// Sube el último fotograma de la pantalla (reutiliza la textura si no cambia de tamaño).
+    fn update_screen(&mut self, frame: &Frame) {
+        let (w, h) = (frame.width as u32, frame.height as u32);
+        let reuse = matches!(self.textures.get(&TexKey::Screen), Some(Some(t)) if (t.width, t.height) == (w, h));
+        if reuse {
+            if let Some(Some(tex)) = self.textures.get(&TexKey::Screen) {
+                self.write(tex, &frame.bgra);
+            }
+        } else {
+            let tex = self.upload(w, h, wgpu::TextureFormat::Bgra8Unorm, &frame.bgra);
+            self.textures.insert(TexKey::Screen, Some(tex));
+        }
+    }
+
+    fn ensure_image(&mut self, path: &str) {
+        let key = TexKey::Image(path.to_string());
+        if self.textures.contains_key(&key) {
+            return;
+        }
+        let tex = match image::open(path) {
+            Ok(img) => {
+                let mut rgba = img.to_rgba8();
+                premultiply(&mut rgba);
+                Some(self.upload(rgba.width(), rgba.height(), wgpu::TextureFormat::Rgba8Unorm, &rgba))
+            }
+            Err(e) => {
+                log::warn!("No se pudo abrir la imagen {path}: {e}");
+                None
+            }
+        };
+        self.textures.insert(key, tex);
+    }
+
+    fn ensure_text(&mut self, text: &str, size: f32, rgb: u32) {
+        let key = TexKey::Text(text.to_string(), size.to_bits(), rgb);
+        if self.textures.contains_key(&key) {
+            return;
+        }
+        let (fonts, cache) = self.fonts.get_or_insert_with(|| {
+            (cosmic_text::FontSystem::new(), cosmic_text::SwashCache::new())
+        });
+        let tex = rasterize_text(fonts, cache, text, size, rgb)
+            .map(|(w, h, data)| self.upload(w, h, wgpu::TextureFormat::Rgba8Unorm, &data));
+        self.textures.insert(key, tex);
+    }
+
+    /// Compone la escena en un lienzo `width`×`height` y lo devuelve en BGRA.
+    pub fn compose(&mut self, scene: &Scene, canvas: Canvas, width: u32, height: u32, screen: Option<&Frame>) -> Result<Vec<u8>> {
+        let t0 = std::time::Instant::now();
+        self.ensure_target(width, height);
+        if let Some(frame) = screen {
+            self.update_screen(frame);
+        }
+        // 1) Texturas que hacen falta; 2) un rectángulo por fuente visible.
+        let mut quads: Vec<(Quad, TexKey)> = Vec::new();
+        let (cw, ch) = (width as f32, height as f32);
+        let ndc = |(x, y, w, h): (f32, f32, f32, f32)| [x / cw * 2.0 - 1.0, 1.0 - y / ch * 2.0, (x + w) / cw * 2.0 - 1.0, 1.0 - (y + h) / ch * 2.0];
+        for source in &scene.sources {
+            let layout = source.layout(canvas);
+            if !layout.visible {
+                continue;
+            }
+            let opacity = source.opacity.clamp(0.0, 1.0);
+            let rect = (layout.x, layout.y, layout.w, layout.h);
+            let key = match &source.kind {
+                SourceKind::Color { rgb } => {
+                    let c = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0 * opacity;
+                    let color = [c(16), c(8), c(0), opacity];
+                    quads.push((Quad { dst: ndc(rect), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
+                    continue;
+                }
+                SourceKind::Display { .. } | SourceKind::Window { .. } if screen.is_some() => TexKey::Screen,
+                SourceKind::Image { path } => {
+                    self.ensure_image(path);
+                    TexKey::Image(path.clone())
+                }
+                SourceKind::Text { text, size, rgb } => {
+                    self.ensure_text(text, *size, *rgb);
+                    TexKey::Text(text.clone(), size.to_bits(), *rgb)
+                }
+                _ => continue,
+            };
+            let Some(Some(tex)) = self.textures.get(&key) else { continue };
+            let native = (tex.width as f32, tex.height as f32);
+            let (fit, _) = contain(rect, layout.crop.visible(native));
+            let uv = layout.crop.uv(native);
+            quads.push((Quad { dst: ndc(fit), uv, color: [opacity; 4] }, key));
+        }
+
+        self.ensure_uniforms(quads.len() as u64);
+        let (uniform_buffer, uniform_bind, _) = self.uniforms.as_ref().expect("uniformes creados");
+        let mut bytes = vec![0u8; (self.uniform_stride * quads.len() as u64) as usize];
+        for (i, (quad, _)) in quads.iter().enumerate() {
+            let at = i * self.uniform_stride as usize;
+            let data = quad.bytes();
+            bytes[at..at + data.len()].copy_from_slice(&data);
+        }
+        if !bytes.is_empty() {
+            self.queue.write_buffer(uniform_buffer, 0, &bytes);
+        }
+        let target = self.target.as_ref().expect("lienzo creado");
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("joelive-frame") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("joelive-canvas"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            for (i, (_, key)) in quads.iter().enumerate() {
+                let Some(Some(tex)) = self.textures.get(key) else { continue };
+                pass.set_bind_group(0, uniform_bind, &[(i as u64 * self.uniform_stride) as u32]);
+                pass.set_bind_group(1, &tex.bind, &[]);
+                pass.draw(0..6, 0..1);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &target.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(target.padded_row),
+                    rows_per_image: Some(target.height),
+                },
+            },
+            wgpu::Extent3d { width: target.width, height: target.height, depth_or_array_layers: 1 },
+        );
+        let submission = self.queue.submit(std::iter::once(encoder.finish()));
+        let t1 = std::time::Instant::now();
+        let slice = target.readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_secs(2)) })
+            .map_err(|e| anyhow!("la GPU no terminó el fotograma: {e}"))?;
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|e| anyhow!("sin respuesta de la GPU: {e}"))?
+            .map_err(|e| anyhow!("no se pudo leer el lienzo: {e}"))?;
+        let t2 = std::time::Instant::now();
+        let row = (target.width * 4) as usize;
+        let mut out = vec![0u8; row * target.height as usize];
+        {
+            let mapped = slice.get_mapped_range().map_err(|e| anyhow!("no se pudo leer el lienzo: {e:?}"))?;
+            for (y, dst) in out.chunks_exact_mut(row).enumerate() {
+                let at = y * target.padded_row as usize;
+                platform::mem::copy_from_gpu(&mapped[at..at + row], dst);
+            }
+        }
+        target.readback.unmap();
+        if let Some(t) = self.timings.as_mut() {
+            t.prepare += t1 - t0;
+            t.gpu_wait += t2 - t1;
+            t.copy_out += t2.elapsed();
+            t.report();
+        }
+        Ok(out)
+    }
+}
+
+fn premultiply(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = u16::from(px[3]);
+        for c in &mut px[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Texto en negrita, a su tamaño natural, en RGBA premultiplicado.
+fn rasterize_text(
+    fonts: &mut cosmic_text::FontSystem,
+    cache: &mut cosmic_text::SwashCache,
+    text: &str,
+    size: f32,
+    rgb: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping, Weight};
+    let size = size.clamp(4.0, 2000.0);
+    let line = (size * 1.25).ceil();
+    let mut buffer = Buffer::new(fonts, Metrics::new(size, line));
+    buffer.set_size(None, None);
+    let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(fonts, false);
+    let (mut w, mut lines) = (0.0f32, 0usize);
+    for run in buffer.layout_runs() {
+        w = w.max(run.line_w);
+        lines += 1;
+    }
+    let (w, h) = (w.ceil() as u32, (lines as f32 * line).ceil() as u32);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    let base = Color::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+    buffer.draw(fonts, cache, base, |x, y, gw, gh, color| {
+        let a = u16::from(color.a());
+        if a == 0 {
+            return;
+        }
+        for py in y.max(0)..(y + gh as i32).min(h as i32) {
+            for px in x.max(0)..(x + gw as i32).min(w as i32) {
+                let at = ((py as u32 * w + px as u32) * 4) as usize;
+                // Glifos que se solapan: se queda la cobertura mayor.
+                if u16::from(data[at + 3]) >= a {
+                    continue;
+                }
+                data[at] = ((u16::from(color.r()) * a + 127) / 255) as u8;
+                data[at + 1] = ((u16::from(color.g()) * a + 127) / 255) as u8;
+                data[at + 2] = ((u16::from(color.b()) * a + 127) / 255) as u8;
+                data[at + 3] = a as u8;
+            }
+        }
+    });
+    Some((w, h, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Crop, Source};
+
+    /// Color de fondo, imagen con transparencia recortada y texto: comprueba
+    /// píxeles concretos y deja el lienzo en `JOELIVE_TEST_PNG` si se pide.
+    #[test]
+    fn composes_color_image_and_text() {
+        let Ok(mut gpu) = GpuCompositor::new() else {
+            eprintln!("sin GPU con Vulkan: prueba omitida");
+            return;
+        };
+        let (w, h) = (640u32, 360u32);
+        let dir = std::env::temp_dir().join(format!("joelive-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Imagen 100×50: mitad izquierda roja opaca, mitad derecha verde al 50 %.
+        let img = image::RgbaImage::from_fn(100, 50, |x, _| if x < 50 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 255, 0, 128]) });
+        let path = dir.join("half.png");
+        img.save(&path).unwrap();
+
+        let mut scene = Scene::new("test");
+        let mut bg = Source::new("fondo", SourceKind::Color { rgb: 0x0000FF }, (w, h));
+        bg.opacity = 1.0;
+        scene.sources.push(bg);
+        let mut pic = Source::new("imagen", SourceKind::Image { path: path.to_string_lossy().into() }, (w, h));
+        (pic.x, pic.y, pic.w, pic.h) = (20.0, 20.0, 200.0, 100.0);
+        scene.sources.push(pic.clone());
+        // La misma imagen recortada a su mitad roja, encajada en un cuadrado.
+        pic.crop = Crop { left: 0.0, top: 0.0, right: 50.0, bottom: 0.0 };
+        (pic.x, pic.y, pic.w, pic.h) = (300.0, 20.0, 100.0, 100.0);
+        scene.sources.push(pic);
+        let mut text = Source::new("texto", SourceKind::Text { text: "Joelive".into(), size: 64.0, rgb: 0xFFFFFF }, (w, h));
+        (text.x, text.y) = (20.0, 200.0);
+        scene.sources.push(text);
+
+        let out = gpu.compose(&scene, Canvas::Main, w, h, None).unwrap();
+        let px = |x: u32, y: u32| {
+            let at = ((y * w + x) * 4) as usize;
+            [out[at], out[at + 1], out[at + 2]] // B, G, R
+        };
+        if let Some(png) = std::env::var_os("JOELIVE_TEST_PNG") {
+            let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
+        }
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3);
+        assert!(near(px(600, 340), [255, 0, 0]), "fondo azul: {:?}", px(600, 340));
+        assert!(near(px(60, 70), [0, 0, 255]), "mitad roja de la imagen: {:?}", px(60, 70));
+        // Verde al 50 % sobre azul: G ≈ 128, B ≈ 127.
+        let blend = px(180, 70);
+        assert!(blend[1].abs_diff(128) <= 4 && blend[0].abs_diff(127) <= 4 && blend[2] <= 3, "verde translúcido: {blend:?}");
+        // Recorte: sólo la mitad roja, encajada (50×50 → 100×100) en x 300..400.
+        assert!(near(px(350, 70), [0, 0, 255]), "recorte: {:?}", px(350, 70));
+        assert!(near(px(395, 70), [0, 0, 255]), "recorte sin verde: {:?}", px(395, 70));
+        // Texto: algún píxel blanco en su caja, ninguno fuera.
+        let white = |x0, y0, x1, y1| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px(x, y) == [255, 255, 255]).count();
+        assert!(white(20, 200, 300, 290) > 500, "texto blanco en su sitio");
+        assert_eq!(white(320, 200, 640, 360), 0, "nada de texto fuera de su caja");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -10,4 +10,5 @@ pub mod aac;
 pub mod cg;
 pub mod input;
 pub mod iokit;
+pub mod mem;
 pub mod process;

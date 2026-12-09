@@ -5,10 +5,12 @@
 //! en bloques de `frames_per_packet` frames f32 intercalados; sale AAC crudo
 //! (sin cabecera ADTS), un paquete por bloque, que es lo que espera FLV.
 //!
-//! GStreamer codifica en su propio hilo: `encode` entrega el bloque y devuelve
-//! el paquete más antiguo que ya esté listo (o ninguno todavía). El mezclador
-//! lleva la cuenta de bloques entregados frente a paquetes recibidos, así que
-//! ese desfase se tiene en cuenta en los tiempos igual que el de AudioToolbox.
+//! GStreamer codifica en su propio hilo, pero `encode` se comporta como
+//! AudioToolbox: cuando lo entregado ya da para otro paquete (1024 frames a la
+//! frecuencia de salida), lo espera y lo devuelve. Medido con voaacenc 1.24: a
+//! la misma frecuencia sale un paquete por bloque desde el primero (sin
+//! retardo inicial); al convertir a 44,1 kHz el resampler retiene menos de
+//! `RESAMPLER_SLACK` frames.
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -17,6 +19,12 @@ use std::collections::VecDeque;
 
 /// Código de error genérico (AudioToolbox da `OSStatus`; aquí no hay más detalle).
 const FAILED: i32 = -1;
+/// Frames de AAC-LC por paquete.
+const AAC_FRAMES: u64 = 1024;
+/// Frames de salida que puede retener `audioresample` al cambiar de frecuencia.
+const RESAMPLER_SLACK: u64 = 64;
+/// Lo más que se espera a un paquete que ya debería estar.
+const PACKET_WAIT: gst::ClockTime = gst::ClockTime::from_mseconds(50);
 
 pub struct AacEncoder {
     pipeline: gst::Pipeline,
@@ -27,6 +35,8 @@ pub struct AacEncoder {
     frames_per_packet: u32,
     /// Frames entregados, para el PTS de cada bloque.
     frames_in: u64,
+    /// Paquetes recibidos del codificador.
+    packets_out: u64,
     ready: VecDeque<Vec<u8>>,
     current: Vec<u8>,
     params: (u32, u32),
@@ -75,6 +85,7 @@ impl AacEncoder {
             channels,
             frames_per_packet,
             frames_in: 0,
+            packets_out: 0,
             ready: VecDeque::new(),
             current: Vec::new(),
             params: (output_rate, bitrate_bps),
@@ -100,7 +111,16 @@ impl AacEncoder {
         }
         self.frames_in += u64::from(self.frames_per_packet);
         self.src.push_buffer(buffer).map_err(|_| FAILED)?;
-        while let Some(sample) = self.sink.try_pull_sample(gst::ClockTime::ZERO) {
+        let expected = self.expected_packets();
+        loop {
+            let wait = if self.packets_out < expected { PACKET_WAIT } else { gst::ClockTime::ZERO };
+            let Some(sample) = self.sink.try_pull_sample(wait) else {
+                if self.packets_out < expected {
+                    log::warn!("El codificador AAC va con retraso ({} de {expected} paquetes)", self.packets_out);
+                }
+                break;
+            };
+            self.packets_out += 1;
             if let Some(map) = sample.buffer().and_then(|b| b.map_readable().ok()) {
                 self.ready.push_back(map.as_slice().to_vec());
             }
@@ -112,6 +132,16 @@ impl AacEncoder {
             }
             None => Ok(None),
         }
+    }
+
+    /// Paquetes que ya deberían haber salido con lo entregado.
+    fn expected_packets(&self) -> u64 {
+        let (output_rate, _) = self.params;
+        if output_rate == self.sample_rate {
+            return self.frames_in / AAC_FRAMES;
+        }
+        let out_frames = self.frames_in * u64::from(output_rate) / u64::from(self.sample_rate);
+        out_frames.saturating_sub(RESAMPLER_SLACK) / AAC_FRAMES
     }
 
     /// Empieza de cero: lo que estaba dentro del codificador se pierde.
@@ -132,3 +162,4 @@ impl Drop for AacEncoder {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
+

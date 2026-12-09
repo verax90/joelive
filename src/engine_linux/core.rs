@@ -12,6 +12,7 @@ use super::audio::Mixer;
 use super::capture::ScreenCapture;
 use super::devices::AudioCapture;
 use super::compositor;
+use super::gpu_compositor::GpuCompositor;
 use super::enhanced::EnhancedState;
 use super::flv::{self, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
@@ -129,6 +130,8 @@ struct Inner {
     frames_lagged: AtomicU64,
     screen: Mutex<Screen>,
     audio: Mutex<AudioSessions>,
+    /// Con qué se compone (lo actualiza el hilo de render).
+    renderer: Mutex<Renderer>,
     preview_seen_ns: AtomicU64,
     running: AtomicBool,
 }
@@ -155,6 +158,7 @@ impl Engine {
             frames_lagged: AtomicU64::new(0),
             screen: Mutex::default(),
             audio: Mutex::default(),
+            renderer: Mutex::default(),
             preview_seen_ns: AtomicU64::new(0),
             running: AtomicBool::new(true),
         };
@@ -458,6 +462,10 @@ impl Engine {
     fn spawn_render(&self) {
         let weak = Arc::downgrade(&self.inner);
         let spawned = std::thread::Builder::new().name("joelive-render".into()).spawn(move || {
+            // La GPU se abre la primera vez que hay que componer; sin ella, la CPU.
+            let mut gpu: Option<GpuCompositor> = None;
+            let mut gpu_tried = false;
+            let mut gpu_errors = 0u32;
             let mut rendered = 0u32;
             let mut window = Instant::now();
             loop {
@@ -477,7 +485,45 @@ impl Engine {
                 let (_, _, next) = super::sys::video_ticks(Instant::now(), fps);
                 let scene = inner.scene.lock().clone();
                 let screen = inner.screen.lock().capture.as_ref().and_then(|c| c.latest());
-                let frame = compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen.as_ref());
+                if !gpu_tried && std::env::var_os("JOELIVE_CPU_COMPOSITOR").is_some() {
+                    log::info!("JOELIVE_CPU_COMPOSITOR: se compone en la CPU");
+                    gpu_tried = true;
+                }
+                if !gpu_tried {
+                    gpu_tried = true;
+                    match GpuCompositor::new() {
+                        Ok(g) => {
+                            *inner.renderer.lock() = Renderer::Metal { name: format!("{} (Vulkan)", g.adapter), registry_id: 0 };
+                            gpu = Some(g);
+                        }
+                        Err(e) => {
+                            log::warn!("Sin compositor en la GPU, se compone en la CPU: {e:#}");
+                            *inner.renderer.lock() = Renderer::Failed;
+                        }
+                    }
+                }
+                let composed = gpu.as_mut().map(|g| g.compose(&scene, Canvas::Main, video.width, video.height, screen.as_ref()));
+                let frame = match composed {
+                    Some(Ok(frame)) => {
+                        gpu_errors = 0;
+                        frame
+                    }
+                    other => {
+                        if let Some(Err(e)) = other {
+                            gpu_errors += 1;
+                            if gpu_errors.is_power_of_two() {
+                                log::warn!("Fallo del compositor en la GPU ({gpu_errors} seguidos): {e:#}");
+                            }
+                            if gpu_errors >= 30 {
+                                log::error!("El compositor en la GPU no se recupera: se sigue en la CPU");
+                                gpu = None;
+                                *inner.renderer.lock() = Renderer::Failed;
+                            }
+                        }
+                        compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen.as_ref())
+                    }
+                };
+
                 if let Some((encoder, started)) = session {
                     let pts = started.elapsed().as_nanos() as u64;
                     encoder.push_bgra(frame.clone(), pts, 1_000_000_000 / u64::from(fps));
@@ -562,7 +608,8 @@ impl Engine {
     }
 
     pub fn stats(&self) -> Stats {
-        let gpu = self.inner.gpu.lock().sample(&Renderer::Pending);
+        let renderer = self.inner.renderer.lock().clone();
+        let gpu = self.inner.gpu.lock().sample(&renderer);
         let mut stats = Stats {
             gpu,
             render_fps: self.inner.render_fps_x100.load(Ordering::Relaxed) as f32 / 100.0,
@@ -612,3 +659,118 @@ impl Inner {
         seen != 0 && super::sys::now_ns().saturating_sub(seen) < PREVIEW_IDLE.as_nanos() as u64
     }
 }
+
+/// Servidor RTMP falso para las pruebas de la salida y de la UI. Copia del de
+/// `engine/core/enhanced_session.rs`, que sólo se compila en macOS.
+#[cfg(test)]
+mod test_server {
+    use crate::engine::flv::Amf;
+    use crate::engine::rtmp::{ChunkReader, Message, write_chunks};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Servidor RTMP mínimo: acepta la publicación y reenvía lo que recibe.
+    pub(crate) fn fake_server() -> (u16, mpsc::Receiver<Message>) {
+        fake_server_with_pause(None)
+    }
+
+    fn fake_server_with_pause(resume: Option<mpsc::Receiver<()>>) -> (u16, mpsc::Receiver<Message>) {
+        let (port, rx, _) = fake_publications(resume, 0);
+        (port, rx)
+    }
+
+    /// Acepta `cuts + 1` publicaciones; las `cuts` primeras se cortan al recibir
+    /// la señal del emisor devuelto.
+    fn fake_publications(
+        mut resume: Option<mpsc::Receiver<()>>, cuts: usize,
+    ) -> (u16, mpsc::Receiver<Message>, mpsc::Sender<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let (cut_tx, cut_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for publication in 0..=cuts {
+                serve_publication(&listener, &tx, resume.take(), (publication < cuts).then_some(&cut_rx));
+            }
+        });
+        (port, rx, cut_tx)
+    }
+
+    fn serve_publication(
+        listener: &TcpListener, tx: &mpsc::Sender<Message>, mut resume: Option<mpsc::Receiver<()>>,
+        cut: Option<&mpsc::Receiver<()>>,
+    ) {
+        // Una sonda HTTP local puede abrir el puerto antes que el emisor.
+        // Sólo un saludo RTMP inicia la publicación que se comprueba aquí.
+        let mut c0c1 = [0u8; 1537];
+        let mut sock = loop {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            if sock.read_exact(&mut c0c1[..1]).is_ok() && c0c1[0] == 3 {
+                break sock;
+            }
+        };
+        sock.read_exact(&mut c0c1[1..]).unwrap();
+        let mut s = vec![3u8];
+        s.extend_from_slice(&[0u8; 1536]);
+        s.extend_from_slice(&c0c1[1..]);
+        sock.write_all(&s).unwrap();
+        let mut c2 = [0u8; 1536];
+        sock.read_exact(&mut c2).unwrap();
+        let mut reader = ChunkReader::default();
+        let mut buf = [0u8; 64 * 1024];
+        let reply = |sock: &mut std::net::TcpStream, values: &[Amf]| {
+            let mut body = Vec::new();
+            values.iter().for_each(|v| v.encode(&mut body));
+            let mut out = Vec::new();
+            write_chunks(&mut out, 3, 20, 0, 0, &body, 128);
+            sock.write_all(&out).unwrap();
+        };
+        loop {
+            let n = match sock.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            for msg in reader.feed(&buf[..n]).unwrap() {
+                if msg.type_id == 20 {
+                    let cmd = crate::engine::flv::amf_decode_all(&msg.payload);
+                    let name = cmd.first().and_then(Amf::as_str).unwrap_or_default().to_string();
+                    let txn = cmd.get(1).and_then(Amf::as_f64).unwrap_or(0.0);
+                    match name.as_str() {
+                        "connect" => reply(&mut sock, &[Amf::str("_result"), Amf::Number(txn), Amf::Null, Amf::Null]),
+                        "createStream" => {
+                            reply(&mut sock, &[Amf::str("_result"), Amf::Number(txn), Amf::Null, Amf::Number(1.0)])
+                        }
+                        "publish" => {
+                            let key = cmd.get(3).and_then(Amf::as_str).unwrap_or_default().to_string();
+                            tx.send(Message { type_id: 0, stream_id: 0, timestamp: 0, payload: key.into_bytes() })
+                                .ok();
+                            reply(
+                                &mut sock,
+                                &[
+                                    Amf::str("onStatus"),
+                                    Amf::Number(0.0),
+                                    Amf::Null,
+                                    Amf::Object(vec![
+                                        ("level".into(), Amf::str("status")),
+                                        ("code".into(), Amf::str("NetStream.Publish.Start")),
+                                    ]),
+                                ],
+                            );
+                            if let Some(resume) = resume.take() {
+                                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if matches!(msg.type_id, 8 | 9 | 18) {
+                    if tx.send(msg).is_err() || cut.is_some_and(|c| c.try_recv().is_ok()) { return; }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+pub(crate) use test_server::fake_server;

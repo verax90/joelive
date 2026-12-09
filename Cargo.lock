@@ -4179,6 +4179,7 @@ dependencies = [
  "async-channel",
  "bytes",
  "chrono",
+ "cosmic-text",
  "crossbeam-channel",
  "dirs 7.0.0",
  "dispatch2",
@@ -4210,6 +4211,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "webpki-roots",
+ "wgpu",
 ]
 
 [[package]]

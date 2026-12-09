@@ -17,6 +17,7 @@ pub mod enhanced;
 pub mod flv;
 #[path = "../engine/gpu.rs"]
 pub mod gpu;
+pub mod gpu_compositor;
 #[path = "../engine/output.rs"]
 pub mod output;
 #[path = "../engine/rtmp.rs"]
