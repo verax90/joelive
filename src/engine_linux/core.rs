@@ -284,6 +284,8 @@ struct Inner {
     chat: Mutex<ChatState>,
     /// Dónde ha quedado el mensaje actual en el lienzo (para la X de la interfaz).
     chat_rect: Mutex<Option<(f32, f32, f32, f32)>>,
+    /// Tamaño nativo de cada fuente con imagen (ver `native_size`).
+    native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
     gpu: Mutex<GpuSampler>,
     scene: Mutex<Arc<Scene>>,
     transition: Mutex<TransitionSettings>,
@@ -321,6 +323,7 @@ impl Engine {
             chat_messages: Mutex::default(),
             chat: Mutex::default(),
             chat_rect: Mutex::default(),
+            native_sizes: Mutex::default(),
             gpu: Mutex::default(),
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             transition: Mutex::new(config.transition),
@@ -616,8 +619,10 @@ impl Engine {
         *self.inner.chat_rect.lock()
     }
 
-    pub fn native_size(&self, _source_id: u64) -> Option<(f32, f32)> {
-        None
+    /// Tamaño en píxeles de lo que muestra una fuente (pantalla, cámara,
+    /// imagen, texto), una vez compuesta al menos una vez.
+    pub fn native_size(&self, source_id: u64) -> Option<(f32, f32)> {
+        self.inner.native_sizes.lock().get(&source_id).copied()
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -831,6 +836,7 @@ impl Engine {
                         gpu_errors = 0;
                         if let Some(g) = gpu.as_ref() {
                             *inner.chat_rect.lock() = g.chat_rect;
+                            inner.native_sizes.lock().extend(g.native_sizes.iter().map(|(k, v)| (*k, *v)));
                         }
                         frame
                     }

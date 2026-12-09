@@ -3021,6 +3021,10 @@ fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste:
     menu.item(menu_item(main, tr("Copiar fuente", "Copy source"), move |m, window, cx| m.copy_source(id, window, cx)).action(Box::new(CopyItem)))
         .item(menu_item(main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
         .separator()
+        .item(menu_item(main, tr("Ajustar al lienzo", "Fit to canvas"), move |m, _, cx| {
+            m.focus_source(id, cx);
+            m.fit_to_canvas(id, cx);
+        }))
         .item(menu_item(main, tr("Propiedades…", "Properties…"), move |m, window, cx| {
             m.focus_source(id, cx);
             dialogs::edit_source(m, id, window, cx);

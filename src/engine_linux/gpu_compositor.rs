@@ -119,6 +119,9 @@ pub struct GpuCompositor {
     pub adapter: String,
     /// Dónde quedó el mensaje actual del chat en el último lienzo.
     pub chat_rect: Option<(f32, f32, f32, f32)>,
+    /// Tamaño nativo (píxeles) de cada fuente con imagen del último lienzo,
+    /// por id: lo usa «Ajustar al lienzo».
+    pub native_sizes: HashMap<u64, (f32, f32)>,
     /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
     timings: Option<Timings>,
 }
@@ -265,6 +268,7 @@ impl GpuCompositor {
             textures: HashMap::new(),
             cards: Default::default(),
             chat_rect: None,
+            native_sizes: HashMap::new(),
             adapter: info.name.clone(),
             timings: std::env::var_os("JOELIVE_TIMINGS").map(|_| Timings::default()),
         };
@@ -512,6 +516,7 @@ impl GpuCompositor {
             };
             let Some(Some(tex)) = self.textures.get(&key) else { continue };
             let native = (tex.width as f32, tex.height as f32);
+            self.native_sizes.insert(source.id, native);
             let (fit, _) = contain(rect, layout.crop.visible(native));
             let uv = layout.crop.uv(native);
             quads.push((Quad { dst: ndc(fit, cw, ch), uv, color: [opacity; 4] }, key));
