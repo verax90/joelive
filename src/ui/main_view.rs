@@ -2109,7 +2109,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("undo-2"))
-                                    .tooltip(tr("Deshacer (⌘Z)", "Undo (⌘Z)"))
+                                    .tooltip(trf!("Deshacer ({}Z)", "Undo ({}Z)", super::MOD_KEY))
                                     .disabled(!m.can_undo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
                             )
@@ -2118,7 +2118,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("redo-2"))
-                                    .tooltip(tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)"))
+                                    .tooltip(if cfg!(target_os = "macos") { tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)").to_string() } else { tr("Rehacer (Ctrl+Mayús+Z)", "Redo (Ctrl+Shift+Z)").to_string() })
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
@@ -2128,7 +2128,7 @@ impl Render for TopBar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip(tr("Ajustes (⌘,)", "Settings (⌘,)"))
+                            .tooltip(trf!("Ajustes ({},)", "Settings ({},)", super::MOD_KEY))
                             .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
                     )),
             )
@@ -3205,7 +3205,7 @@ impl Dock {
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
                 .when(self.scene_hints && ix < 9, |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("⌘{}", ix + 1)))
+                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("{}{}", super::MOD_KEY, ix + 1)))
                 })
                 .context_menu({
                     let weak = main.downgrade();
@@ -3588,8 +3588,8 @@ impl Dock {
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(tr(
-                        "Todo lo que suena en el Mac (excepto Joelive)",
-                        "Everything playing on the Mac (except Joelive)",
+                        if cfg!(target_os = "macos") { "Todo lo que suena en el Mac (excepto Joelive)" } else { "Todo lo que suena en el equipo" },
+                        if cfg!(target_os = "macos") { "Everything playing on the Mac (except Joelive)" } else { "Everything playing on the computer" },
                     ))
                     .into_any_element(),
                 audio.system_enabled,

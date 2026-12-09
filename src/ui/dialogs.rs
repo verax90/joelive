@@ -1896,8 +1896,8 @@ impl Render for SourceEditor {
                                 .text_xs()
                                 .text_color(muted)
                                 .child(tr(
-                                    "En el preview: arrastra los tiradores laterales, o ⌥ + esquina.",
-                                    "In the preview: drag the side handles, or ⌥ + corner.",
+                                    if cfg!(target_os = "macos") { "En el preview: arrastra los tiradores laterales, o ⌥ + esquina." } else { "En el preview: arrastra los tiradores laterales, o Alt + esquina." },
+                                    if cfg!(target_os = "macos") { "In the preview: drag the side handles, or ⌥ + corner." } else { "In the preview: drag the side handles, or Alt + corner." },
                                 )),
                         ),
                     app,

@@ -271,23 +271,23 @@ fn apply_theme(cx: &mut App) {
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-s", ToggleStream, None),
-        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-        KeyBinding::new("cmd-1", Scene1, None),
-        KeyBinding::new("cmd-2", Scene2, None),
-        KeyBinding::new("cmd-3", Scene3, None),
-        KeyBinding::new("cmd-4", Scene4, None),
-        KeyBinding::new("cmd-5", Scene5, None),
-        KeyBinding::new("cmd-6", Scene6, None),
-        KeyBinding::new("cmd-7", Scene7, None),
-        KeyBinding::new("cmd-8", Scene8, None),
-        KeyBinding::new("cmd-9", Scene9, None),
+        KeyBinding::new(shortcut!("q"), Quit, None),
+        KeyBinding::new(shortcut!(","), OpenSettings, None),
+        KeyBinding::new(shortcut!("shift-s"), ToggleStream, None),
+        KeyBinding::new(shortcut!("shift-r"), ToggleRecord, None),
+        KeyBinding::new(shortcut!("1"), Scene1, None),
+        KeyBinding::new(shortcut!("2"), Scene2, None),
+        KeyBinding::new(shortcut!("3"), Scene3, None),
+        KeyBinding::new(shortcut!("4"), Scene4, None),
+        KeyBinding::new(shortcut!("5"), Scene5, None),
+        KeyBinding::new(shortcut!("6"), Scene6, None),
+        KeyBinding::new(shortcut!("7"), Scene7, None),
+        KeyBinding::new(shortcut!("8"), Scene8, None),
+        KeyBinding::new(shortcut!("9"), Scene9, None),
         // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new("cmd-+", ChatZoomIn, None),
-        KeyBinding::new("cmd-=", ChatZoomIn, None),
-        KeyBinding::new("cmd--", ChatZoomOut, None),
+        KeyBinding::new(shortcut!("+"), ChatZoomIn, None),
+        KeyBinding::new(shortcut!("="), ChatZoomIn, None),
+        KeyBinding::new(shortcut!("-"), ChatZoomOut, None),
         KeyBinding::new("backspace", DeleteSelected, Some("Joelive")),
         KeyBinding::new("delete", DeleteSelected, Some("Joelive")),
         KeyBinding::new("left", NudgeLeft, Some("Joelive")),
@@ -296,11 +296,11 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NudgeDown, Some("Joelive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Joelive")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Joelive")),
-        KeyBinding::new("cmd-y", Redo, Some("Joelive")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Joelive")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Joelive")),
+        KeyBinding::new(shortcut!("z"), Undo, Some("Joelive")),
+        KeyBinding::new(shortcut!("shift-z"), Redo, Some("Joelive")),
+        KeyBinding::new(shortcut!("y"), Redo, Some("Joelive")),
+        KeyBinding::new(shortcut!("c"), CopyItem, Some("Joelive")),
+        KeyBinding::new(shortcut!("v"), PasteItem, Some("Joelive")),
     ]);
 }
 
@@ -329,6 +329,23 @@ pub fn set_menus(cx: &mut App) {
         ]),
     ]);
 }
+
+/// Un atajo con la tecla de comandos de cada sistema: Cmd en Mac, Ctrl en
+/// Linux. (El `secondary` de GPUI sólo vale en los keymaps que se leen de archivo.)
+macro_rules! shortcut {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $keys) } else { concat!("ctrl-", $keys) }
+    };
+}
+pub(crate) use shortcut;
+
+/// La tecla de comandos en los atajos: `cmd` en Mac, `ctrl` en Linux.
+#[cfg(test)]
+pub const MOD: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+
+/// El modificador de los atajos tal como se escribe en la ayuda de los botones:
+/// ⌘ en Mac, «Ctrl+» en Linux.
+pub const MOD_KEY: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
 
 /// Id de la app en Linux: el de su `.desktop` y su icono.
 pub const APP_ID: &str = "dev.joedoe.joelive";

@@ -730,8 +730,8 @@ impl SettingsView {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
+                        "Las claves se guardan sólo en este equipo (archivo con permisos 600).",
+                        "Keys are stored only on this computer (file with 600 permissions).",
                     )),
             )
     }
@@ -1012,8 +1012,16 @@ impl SettingsView {
             .child(field(
                 tr("Audio del sistema", "System audio"),
                 Some(tr(
-                    "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Joelive se excluye.",
-                    "Captures what plays on the Mac (needs the screen recording permission). Joelive's own audio is left out.",
+                    if cfg!(target_os = "macos") {
+                        "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Joelive se excluye."
+                    } else {
+                        "Captura lo que suena por la salida de audio del equipo. Si escuchas el directo en el mismo equipo, también se capta."
+                    },
+                    if cfg!(target_os = "macos") {
+                        "Captures what plays on the Mac (needs the screen recording permission). Joelive's own audio is left out."
+                    } else {
+                        "Captures what plays through the computer's audio output. If you listen to the stream on the same computer, it is captured too."
+                    },
                 )),
                 Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                     m.config.audio.system_enabled = *on;
@@ -1054,7 +1062,7 @@ impl SettingsView {
                 .detach();
             },
         ));
-        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(tr("Abrir en Finder", "Open in Finder")).on_click(
+        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(if cfg!(target_os = "macos") { tr("Abrir en Finder", "Open in Finder") } else { tr("Abrir la carpeta", "Open the folder") }).on_click(
             on(&main, |m, _: &ClickEvent, _, cx| cx.open_with_system(std::path::Path::new(&m.config.output.record_dir))),
         );
         let app: &App = cx;
@@ -1063,6 +1071,12 @@ impl SettingsView {
             RecordCodec::H264 => "H.264",
         };
         let summary = match quality {
+            // En Linux todavía no hay codificador propio para grabar.
+            RecordQuality::High | RecordQuality::Indistinguishable if cfg!(target_os = "linux") => tr(
+                "En Linux, por ahora, se graba con el vídeo del directo (H.264 por la GPU, el mismo bitrate): esta calidad todavía no está.",
+                "On Linux, for now, the recording uses the stream's video (H.264 on the GPU, same bitrate): this quality isn't available yet.",
+            )
+            .into(),
             RecordQuality::High => trf!(
                 "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps): texto y detalles nítidos sin depender del bitrate de emisión.",
                 "Uses its own {codec_name} hardware encoder at high constant quality ({}×{} {} fps): sharp text and detail regardless of the stream bitrate.",
