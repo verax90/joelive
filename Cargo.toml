@@ -41,6 +41,9 @@ platform = { package = "midulive-platform", path = "crates/platform" }
 
 # Joelive: la misma API de sistema, implementada para Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25.4"
 platform-linux = { package = "joelive-platform-linux", path = "crates/platform-linux" }
 
 [workspace]

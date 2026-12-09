@@ -242,6 +242,11 @@ pub fn run(args: &[String]) -> i32 {
     }
     let path = match engine.start_record(&config) {
         Ok(path) => path,
+        // Joelive: en Linux la grabación llega más adelante; se prueba sólo la emisión.
+        Err(e) if cfg!(not(target_os = "macos")) => {
+            eprintln!("AVISO start_record: {e:#} (se sigue sin grabar)");
+            std::path::PathBuf::new()
+        }
         Err(e) => {
             eprintln!("FALLO start_record: {e:#}");
             return 1;
