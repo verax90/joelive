@@ -97,10 +97,10 @@ fn dock_columns_resize_and_are_remembered(cx: &mut TestAppContext) {
         cx.set_reduce_motion(true);
     });
     let mut config = test_config();
-    config.ui.dock_columns = vec![260., 300., 300., 300., 220.];
+    config.ui.dock_columns = vec![260., 300., 300., 300., 300., 220.];
     let (handle, shell) = cx
         .update(|cx| {
-            let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
+            let bounds = Bounds::centered(None, size(px(1520.), px(860.)), cx);
             let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
             gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx)))
         })
@@ -112,10 +112,10 @@ fn dock_columns_resize_and_are_remembered(cx: &mut TestAppContext) {
 
     // Se restauran los anchos guardados: las columnas fijas tal cual y el resto llena la ventana.
     let sizes: Vec<f32> = columns.read_with(cx, |c, _| c.sizes().iter().map(|w| f32::from(*w)).collect());
-    assert_eq!(sizes.len(), 5);
-    assert_eq!((sizes[0], sizes[4]), (260., 220.), "{sizes:?}");
-    assert!((sizes.iter().sum::<f32>() - (1320. - 8.)).abs() <= 1., "{sizes:?}");
-    assert!((sizes[1] - sizes[2]).abs() <= 1. && (sizes[2] - sizes[3]).abs() <= 1., "{sizes:?}");
+    assert_eq!(sizes.len(), 6);
+    assert_eq!((sizes[0], sizes[5]), (260., 220.), "{sizes:?}");
+    assert!((sizes.iter().sum::<f32>() - (1520. - 8.)).abs() <= 1., "{sizes:?}");
+    assert!(sizes[1..5].windows(2).all(|w| (w[0] - w[1]).abs() <= 1.), "{sizes:?}");
 
     // Arrastrar un divisor guarda los anchos; los mínimos se respetan.
     cx.update_window(handle, |_, window, cx| {

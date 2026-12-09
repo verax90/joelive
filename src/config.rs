@@ -1646,6 +1646,25 @@ pub struct Config {
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
+    /// Botonera: sonidos que se lanzan durante el directo.
+    pub soundboard: Vec<Sound>,
+}
+
+/// Un sonido de la botonera.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    /// De 0 a 1.
+    pub volume: f32,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self { id: 0, name: String::new(), path: String::new(), volume: 0.8 }
+    }
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1751,6 +1770,7 @@ impl Default for Config {
             youtube: None,
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
+            soundboard: Vec::new(),
         }
     }
 }
@@ -1857,6 +1877,11 @@ impl Config {
         } else {
             0.0
         };
+        // Antes de la botonera había cinco columnas: se mete en su sitio (tras
+        // el mezclador) sin perder los anchos de las demás.
+        if self.ui.dock_columns.len() == 5 {
+            self.ui.dock_columns.insert(3, 220.0);
+        }
         for col in &mut self.ui.dock_columns {
             *col = finite_clamp(*col, 220.0, 80.0, 2000.0);
         }
@@ -2108,6 +2133,17 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn five_saved_dock_columns_make_room_for_the_soundboard() {
+        let mut config = Config::default();
+        config.ui.dock_columns = vec![190., 300., 320., 280., 236.];
+        config.normalize();
+        assert_eq!(config.ui.dock_columns, vec![190., 300., 320., 220., 280., 236.]);
+        // Y un archivo sin botonera la carga vacía.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.soundboard.is_empty());
+    }
+
 
     #[test]
     fn youtube_live_page_is_the_connected_channel() {

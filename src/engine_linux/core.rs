@@ -338,6 +338,7 @@ struct Inner {
     screen: Mutex<Screen>,
     cameras: Mutex<HashMap<String, CameraSlot>>,
     audio: Mutex<AudioSessions>,
+    sounds: super::sounds::Sounds,
     /// Con qué se compone (lo actualiza el hilo de render).
     renderer: Mutex<Renderer>,
     preview_seen_ns: AtomicU64,
@@ -357,6 +358,7 @@ impl Engine {
             chat_messages: Mutex::default(),
             chat: Mutex::default(),
             alert: Mutex::default(),
+            sounds: Default::default(),
             chat_rect: Mutex::default(),
             native_sizes: Mutex::default(),
             gpu: Mutex::default(),
@@ -407,6 +409,18 @@ impl Engine {
         if self.inner.chat.lock().current.is_none() {
             *self.inner.chat_rect.lock() = None;
         }
+    }
+
+    /// Reproduce un sonido de la botonera: por los altavoces y en el directo.
+    pub fn play_sound(&self, path: &str, volume: f32) -> Result<()> {
+        // Con el audio del sistema capturado, ya entra por ahí.
+        let to_mix = self.inner.audio.lock().system.is_none();
+        self.inner.sounds.play(path, volume, &self.inner.mixer, to_mix)
+    }
+
+    /// Para todos los sonidos de la botonera.
+    pub fn stop_sounds(&self) {
+        self.inner.sounds.stop_all();
     }
 
     /// Muestra (o quita) una alerta en las fuentes «Alertas de Twitch».

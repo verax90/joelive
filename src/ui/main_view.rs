@@ -945,6 +945,55 @@ impl MainView {
         }
     }
 
+    /// Añade sonidos a la botonera (con el nombre de su archivo).
+    pub fn add_sounds(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr("Añadir sonidos", "Add sounds").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            this.update(cx, |m, cx| {
+                for path in paths {
+                    let name = path.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " ")).unwrap_or_default();
+                    m.config.soundboard.push(crate::config::Sound {
+                        id: crate::config::new_id(),
+                        name,
+                        path: path.to_string_lossy().to_string(),
+                        ..Default::default()
+                    });
+                }
+                m.settings_changed(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn play_sound(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sound) = self.config.soundboard.iter().find(|s| s.id == id) else { return };
+        if let Err(error) = self.engine.play_sound(&sound.path, sound.volume) {
+            window.push_notification(
+                Notification::error(format!("{error:#}")).title(trf!("No se pudo reproducir «{}»", "Couldn't play “{}”", sound.name)),
+                cx,
+            );
+        }
+    }
+
+    pub fn set_sound_volume(&mut self, id: u64, volume: f32, cx: &mut Context<Self>) {
+        if let Some(sound) = self.config.soundboard.iter_mut().find(|s| s.id == id) {
+            sound.volume = volume;
+            self.settings_changed(cx);
+        }
+    }
+
+    pub fn remove_sound(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.config.soundboard.retain(|s| s.id != id);
+        self.settings_changed(cx);
+    }
+
     pub fn remove_mouse_button(&mut self, button: i64, cx: &mut Context<Self>) {
         self.config.mouse_buttons.retain(|b| b.button != button);
         self.apply_mouse_buttons(cx);
@@ -1760,7 +1809,7 @@ impl Shell {
     /// Veces que se ha construido cada columna del panel inferior (escenas,
     /// fuentes, mezclador, destinos y controles).
     #[cfg(test)]
-    pub fn dock_panel_renders(&self, cx: &App) -> [usize; 5] {
+    pub fn dock_panel_renders(&self, cx: &App) -> [usize; 6] {
         self.dock.read(cx).panels.each_ref().map(|panel| panel.read(cx).renders)
     }
 
@@ -2580,7 +2629,7 @@ struct Dock {
     main: Entity<MainView>,
     columns: Entity<ResizableState>,
     /// Cada columna es una vista cacheada propia (ver `DockColumn`).
-    panels: [Entity<DockColumn>; 5],
+    panels: [Entity<DockColumn>; 6],
     meters: Entity<Meters>,
     /// Dónde quedó cada barra de los vúmetros (ver `paint_meter_levels`).
     meter_slots: MeterSlots,
@@ -2608,13 +2657,20 @@ enum DockPanel {
     Scenes,
     Sources,
     Mixer,
+    Soundboard,
     Destinations,
     Controls,
 }
 
 impl DockPanel {
-    const ALL: [DockPanel; 5] =
-        [DockPanel::Scenes, DockPanel::Sources, DockPanel::Mixer, DockPanel::Destinations, DockPanel::Controls];
+    const ALL: [DockPanel; 6] = [
+        DockPanel::Scenes,
+        DockPanel::Sources,
+        DockPanel::Mixer,
+        DockPanel::Soundboard,
+        DockPanel::Destinations,
+        DockPanel::Controls,
+    ];
 }
 
 /// Una columna del panel inferior como vista cacheada propia. Cada una se
@@ -2669,6 +2725,7 @@ impl Render for DockColumn {
             DockPanel::Scenes => d.scenes_panel(m, cx),
             DockPanel::Sources => d.sources_panel(m, cx),
             DockPanel::Mixer => d.mixer_panel(m, cx),
+            DockPanel::Soundboard => d.soundboard_panel(m, cx),
             DockPanel::Destinations => d.destinations_panel(m, cx),
             DockPanel::Controls => {
                 // Relleno del botón de emisión: mientras se anima, un frame tras otro.
@@ -2771,11 +2828,13 @@ struct Column {
 }
 
 /// Escenas, fuentes, mezclador, destinos y controles.
-const COLUMNS: [Column; 5] = [
+const COLUMNS: [Column; 6] = [
     Column { default: Some(190.), min: 140., max: 420., fixed: true },
-    Column { default: None, min: 180., max: f32::MAX, fixed: false },
+    Column { default: None, min: 170., max: f32::MAX, fixed: false },
     Column { default: None, min: 220., max: f32::MAX, fixed: false },
-    Column { default: None, min: 180., max: f32::MAX, fixed: false },
+    // Botonera.
+    Column { default: None, min: 150., max: f32::MAX, fixed: false },
+    Column { default: None, min: 160., max: f32::MAX, fixed: false },
     Column { default: Some(236.), min: 200., max: 360., fixed: true },
 ];
 /// Separación horizontal entre columnas (la mitad a cada lado de cada una).
@@ -2880,7 +2939,7 @@ impl Dock {
 
     /// Anchos con los que arrancan las columnas: los guardados, reajustados a
     /// la ventana actual (las fijas se respetan; las demás, en proporción).
-    fn initial_widths(saved: &[f32], available: f32) -> [Option<f32>; 5] {
+    fn initial_widths(saved: &[f32], available: f32) -> [Option<f32>; 6] {
         if saved.len() != COLUMNS.len() || saved.iter().any(|w| !w.is_finite() || *w <= 0.) {
             return COLUMNS.each_ref().map(|c| c.default);
         }
@@ -3036,6 +3095,15 @@ fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste:
             })
             .action(Box::new(DeleteSelected)),
         )
+}
+
+fn sound_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64) -> PopupMenu {
+    let volume = |label: &'static str, v: f32| menu_item(main, label, move |m, _, cx| m.set_sound_volume(id, v, cx));
+    menu.item(volume(tr("Volumen alto", "Loud volume"), 1.0))
+        .item(volume(tr("Volumen normal", "Normal volume"), 0.8))
+        .item(volume(tr("Volumen bajo", "Low volume"), 0.4))
+        .separator()
+        .item(menu_item(main, tr("Eliminar", "Delete"), move |m, _, cx| m.remove_sound(id, cx)))
 }
 
 /// Problemas que conviene revisar antes de emitir (vacío: todo en orden).
@@ -3751,6 +3819,46 @@ impl Dock {
                     .checked(dest.enabled)
                     .on_change(on(main, move |m, on: &bool, window, cx| m.set_destination_enabled(id, *on, window, cx))),
             )
+    }
+
+    /// Botonera: un botón por sonido; al pulsarlo suena en el directo.
+    fn soundboard_panel(&self, m: &MainView, cx: &App) -> Div {
+        let main = &self.main;
+        let theme = cx.theme();
+        let actions = h_flex()
+            .child(
+                tool("sound-stop", AppIcon::Pause.icon(), tr("Parar todos los sonidos", "Stop all sounds"))
+                    .disabled(m.config.soundboard.is_empty())
+                    .on_click(on(main, |m, _: &ClickEvent, _, _| m.engine.stop_sounds())),
+            )
+            .child(
+                tool("sound-add", IconName::Plus, tr("Añadir sonidos", "Add sounds"))
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| m.add_sounds(window, cx))),
+            );
+        let body = if m.config.soundboard.is_empty() {
+            v_flex().size_full().items_center().justify_center().p_3().gap_2().child(
+                div().text_xs().text_center().text_color(theme.muted_foreground).child(tr(
+                    "Añade sonidos cortos (MP3, WAV, OGG…) con + y lánzalos durante el directo.",
+                    "Add short sounds (MP3, WAV, OGG…) with + and play them during the stream.",
+                )),
+            )
+        } else {
+            let buttons = m.config.soundboard.iter().map(|sound| {
+                let id = sound.id;
+                Button::new(("sound", id))
+                    .small()
+                    .outline()
+                    .label(sound.name.clone())
+                    .tooltip(tr("Clic: suena. Botón derecho: opciones", "Click: play. Right-click: options"))
+                    .on_click(on(main, move |m, _: &ClickEvent, window, cx| m.play_sound(id, window, cx)))
+                    .context_menu({
+                        let weak = main.downgrade();
+                        move |menu, _, _| sound_menu(menu, &weak, id)
+                    })
+            });
+            v_flex().size_full().child(div().size_full().p_1().overflow_y_scrollbar().child(h_flex().flex_wrap().gap_1().children(buttons)))
+        };
+        panel("Botonera", "Soundboard", actions, body, cx)
     }
 
     fn destinations_panel(&self, m: &MainView, cx: &App) -> Div {

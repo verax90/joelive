@@ -366,7 +366,7 @@ pub fn run() {
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1040.), px(640.))),
+                    window_min_size: Some(size(px(1120.), px(640.))),
                     // En Linux, el escritorio asocia la ventana a su lanzador
                     // (dev.joedoe.joelive.desktop) por este id.
                     app_id: Some(APP_ID.into()),

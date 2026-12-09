@@ -166,13 +166,13 @@ fn live_tick_only_rebuilds_the_live_stats(cx: &mut TestAppContext) {
     let counter = app_changes.clone();
     let _sub = cx.update(|cx| cx.observe(&main, move |_, _| counter.set(counter.get() + 1)));
     let (dock, status) = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
-    let [scenes, sources, mixer, dests, controls] = shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx));
+    let [scenes, sources, mixer, sounds, dests, controls] = shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx));
     main.update(cx, |m, cx| m.tick(cx));
     draw(cx);
     assert_eq!(shell.read_with(cx, |shell, cx| shell.dock_renders(cx)), (dock + 1, status + 1), "panel y barra de estado");
     assert_eq!(
         shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx)),
-        [scenes, sources, mixer, dests + 1, controls + 1],
+        [scenes, sources, mixer, sounds, dests + 1, controls + 1],
         "del panel, sólo destinos y controles",
     );
     assert_eq!(app_changes.get(), 0, "sin avisar a toda la ventana");
@@ -642,12 +642,12 @@ fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
         f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).size.width)
     };
     // Cada panel ocupa su columna menos 4 + 4 px de separación.
-    for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Destinos", "Controles"].into_iter().enumerate() {
+    for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Botonera", "Destinos", "Controles"].into_iter().enumerate() {
         let selector: &'static str = Box::leak(format!("panel-{title}").into_boxed_str());
         assert_eq!(width(&mut cx, selector), sizes[ix] - 8., "{title}: {sizes:?}");
     }
     // Controles: además, 12 + 12 de margen.
-    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 32., "{sizes:?}");
+    assert_eq!(width(&mut cx, "toggle-stream"), sizes[5] - 32., "{sizes:?}");
     assert!(width(&mut cx, "mixer-mic-device") <= sizes[2] - 32., "{sizes:?}");
     let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
     assert_eq!(width(&mut cx, "status-bar"), window_width);
