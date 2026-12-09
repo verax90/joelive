@@ -614,7 +614,7 @@ impl SettingsView {
                                     Button::new(("settings-dest-del", ix))
                                         .ghost()
                                         .xsmall()
-                                        .icon(IconName::Delete)
+                                        .icon(super::main_view::lucide("trash"))
                                         .tooltip(tr("Eliminar destino", "Remove destination"))
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_dest(id, cx))),
                                 )
@@ -1187,7 +1187,7 @@ impl SettingsView {
                             Button::new(("mouse-remove", button as usize))
                                 .ghost()
                                 .xsmall()
-                                .icon(IconName::Delete)
+                                .icon(super::main_view::lucide("trash"))
                                 .tooltip(tr("Quitar este botón", "Remove this button"))
                                 .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.remove_mouse_button(button, cx))),
                         ),

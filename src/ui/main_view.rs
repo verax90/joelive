@@ -2973,7 +2973,7 @@ fn tool(id: &'static str, icon: impl Into<Icon>, tip: &'static str) -> Button {
 }
 
 /// Icono del set Lucide incluido en gpui-kit que no tiene variante en `IconName`.
-fn lucide(name: &'static str) -> Icon {
+pub(crate) fn lucide(name: &'static str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
 }
 
@@ -3177,7 +3177,7 @@ impl Dock {
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| dialogs::rename_scene(m, window, cx))),
             )
             .child(
-                tool("scene-del", IconName::Delete, tr("Eliminar escena", "Delete scene"))
+                tool("scene-del", lucide("trash"), tr("Eliminar escena", "Delete scene"))
                     .disabled(m.config.scenes.len() <= 1)
                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.delete_scene(cx))),
             );
@@ -3274,7 +3274,7 @@ impl Dock {
                     })),
             )
             .child(
-                tool("source-del", IconName::Delete, tr("Eliminar fuente (⌫)", "Delete source (⌫)"))
+                tool("source-del", lucide("trash"), if cfg!(target_os = "macos") { tr("Eliminar fuente (⌫)", "Delete source (⌫)") } else { tr("Eliminar fuente (Supr)", "Delete source (Del)") })
                     .disabled(!has_selection)
                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.delete_selected(cx))),
             );
