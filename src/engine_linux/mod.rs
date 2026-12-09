@@ -25,6 +25,7 @@ pub mod recorder;
 #[path = "../engine/rtmp.rs"]
 pub mod rtmp;
 pub mod sys;
+pub mod text;
 pub mod video_encoder;
 #[path = "../engine/voice.rs"]
 pub mod voice;

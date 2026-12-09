@@ -11,9 +11,15 @@ pub fn image_size(path: &str) -> Option<(f32, f32)> {
     image::image_dimensions(path).ok().map(|(w, h)| (w as f32, h as f32))
 }
 
-/// Tamaño de la tarjeta más grande de una cuenta atrás. Pendiente del texto en Linux.
-pub fn countdown_size(_countdown: &Countdown) -> Option<(f32, f32)> {
-    None
+/// Tamaño de la caja de una cuenta atrás: el de su texto más ancho (duración
+/// completa o texto final), en píxeles de lienzo.
+pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
+    countdown
+        .layout_texts()
+        .iter()
+        .filter_map(|text| super::text::countdown_card_size(text, &countdown.style))
+        .map(|(w, h)| (w as f32, h as f32))
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
 }
 
 /// Rectángulo de una fuente recortado al lienzo, en píxeles enteros.

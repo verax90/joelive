@@ -74,6 +74,8 @@ enum TexKey {
     Text(String, u32, u32),
     /// La escena entrante de un fundido cruzado, pintada aparte.
     Incoming,
+    /// Tarjeta de cuenta atrás: texto y estilo.
+    Card(String, String),
 }
 
 /// La transición en curso: escena saliente, progreso (0..1) y tipo.
@@ -107,7 +109,8 @@ pub struct GpuCompositor {
     uniforms: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     target: Option<Target>,
     textures: HashMap<TexKey, Option<Tex>>,
-    fonts: Option<(cosmic_text::FontSystem, cosmic_text::SwashCache)>,
+    /// Tarjetas de cuenta atrás guardadas, de la más antigua a la más nueva.
+    cards: std::collections::VecDeque<TexKey>,
     /// Nombre de la GPU, para la barra de estado y el log.
     pub adapter: String,
     /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
@@ -254,7 +257,7 @@ impl GpuCompositor {
             uniforms: None,
             target: None,
             textures: HashMap::new(),
-            fonts: None,
+            cards: Default::default(),
             adapter: info.name.clone(),
             timings: std::env::var_os("JOELIVE_TIMINGS").map(|_| Timings::default()),
         };
@@ -410,12 +413,27 @@ impl GpuCompositor {
         if self.textures.contains_key(&key) {
             return;
         }
-        let (fonts, cache) = self.fonts.get_or_insert_with(|| {
-            (cosmic_text::FontSystem::new(), cosmic_text::SwashCache::new())
-        });
-        let tex = rasterize_text(fonts, cache, text, size, rgb)
-            .map(|(w, h, data)| self.upload(w, h, wgpu::TextureFormat::Rgba8Unorm, &data));
+        let tex = super::text::rasterize(text, &super::text::TextStyle::bold(size, rgb))
+            .map(|b| self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba));
         self.textures.insert(key, tex);
+    }
+
+    /// Tarjeta de una cuenta atrás con su texto de ahora. Cambia cada segundo:
+    /// sólo se guardan las últimas.
+    fn ensure_card(&mut self, text: &str, style: &crate::config::CountdownStyle) -> TexKey {
+        let key = TexKey::Card(text.to_string(), format!("{style:?}"));
+        if !self.textures.contains_key(&key) {
+            let tex = super::text::countdown_card(text, style)
+                .map(|b| self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba));
+            self.textures.insert(key.clone(), tex);
+            self.cards.push_back(key.clone());
+            while self.cards.len() > 8 {
+                if let Some(old) = self.cards.pop_front() {
+                    self.textures.remove(&old);
+                }
+            }
+        }
+        key
     }
 
     /// Un rectángulo por fuente visible de `scene` (prepara sus texturas).
@@ -444,6 +462,10 @@ impl GpuCompositor {
                 SourceKind::Text { text, size, rgb } => {
                     self.ensure_text(text, *size, *rgb);
                     TexKey::Text(text.clone(), size.to_bits(), *rgb)
+                }
+                SourceKind::Countdown(countdown) => {
+                    let text = countdown.display_text(crate::config::now_ms());
+                    self.ensure_card(&text, &countdown.style)
                 }
                 _ => continue,
             };
@@ -594,55 +616,6 @@ fn premultiply(rgba: &mut [u8]) {
     }
 }
 
-/// Texto en negrita, a su tamaño natural, en RGBA premultiplicado.
-fn rasterize_text(
-    fonts: &mut cosmic_text::FontSystem,
-    cache: &mut cosmic_text::SwashCache,
-    text: &str,
-    size: f32,
-    rgb: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
-    use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping, Weight};
-    let size = size.clamp(4.0, 2000.0);
-    let line = (size * 1.25).ceil();
-    let mut buffer = Buffer::new(fonts, Metrics::new(size, line));
-    buffer.set_size(None, None);
-    let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
-    buffer.set_text(text, &attrs, Shaping::Advanced, None);
-    buffer.shape_until_scroll(fonts, false);
-    let (mut w, mut lines) = (0.0f32, 0usize);
-    for run in buffer.layout_runs() {
-        w = w.max(run.line_w);
-        lines += 1;
-    }
-    let (w, h) = (w.ceil() as u32, (lines as f32 * line).ceil() as u32);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut data = vec![0u8; (w * h * 4) as usize];
-    let base = Color::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
-    buffer.draw(fonts, cache, base, |x, y, gw, gh, color| {
-        let a = u16::from(color.a());
-        if a == 0 {
-            return;
-        }
-        for py in y.max(0)..(y + gh as i32).min(h as i32) {
-            for px in x.max(0)..(x + gw as i32).min(w as i32) {
-                let at = ((py as u32 * w + px as u32) * 4) as usize;
-                // Glifos que se solapan: se queda la cobertura mayor.
-                if u16::from(data[at + 3]) >= a {
-                    continue;
-                }
-                data[at] = ((u16::from(color.r()) * a + 127) / 255) as u8;
-                data[at + 1] = ((u16::from(color.g()) * a + 127) / 255) as u8;
-                data[at + 2] = ((u16::from(color.b()) * a + 127) / 255) as u8;
-                data[at + 3] = a as u8;
-            }
-        }
-    });
-    Some((w, h, data))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,6 +651,12 @@ mod tests {
         let mut text = Source::new("texto", SourceKind::Text { text: "Joelive".into(), size: 64.0, rgb: 0xFFFFFF }, (w, h));
         (text.x, text.y) = (20.0, 200.0);
         scene.sources.push(text);
+        // Cuenta atrás parada (5:00) con su caja redondeada, a su tamaño.
+        let countdown = crate::config::Countdown::default();
+        let (cw, chh) = super::super::compositor::countdown_size(&countdown).unwrap();
+        let mut timer = Source::new("cuenta", SourceKind::Countdown(countdown), (w, h));
+        (timer.x, timer.y, timer.w, timer.h) = (w as f32 - cw * 0.5 - 10.0, h as f32 - chh * 0.5 - 10.0, cw * 0.5, chh * 0.5);
+        scene.sources.push(timer);
 
         let out = gpu.compose(&scene, None, Canvas::Main, w, h, None).unwrap();
         let px = |x: u32, y: u32| {
@@ -689,7 +668,7 @@ mod tests {
             image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
         }
         let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3);
-        assert!(near(px(600, 340), [255, 0, 0]), "fondo azul: {:?}", px(600, 340));
+        assert!(near(px(600, 20), [255, 0, 0]), "fondo azul: {:?}", px(600, 20));
         assert!(near(px(60, 70), [0, 0, 255]), "mitad roja de la imagen: {:?}", px(60, 70));
         // Verde al 50 % sobre azul: G ≈ 128, B ≈ 127.
         let blend = px(180, 70);
@@ -700,7 +679,11 @@ mod tests {
         // Texto: algún píxel blanco en su caja, ninguno fuera.
         let white = |x0, y0, x1, y1| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px(x, y) == [255, 255, 255]).count();
         assert!(white(20, 200, 300, 290) > 500, "texto blanco en su sitio");
-        assert_eq!(white(320, 200, 640, 360), 0, "nada de texto fuera de su caja");
+        assert_eq!(white(320, 200, 640, 360 - (chh * 0.5) as u32 - 12), 0, "nada de texto fuera de su caja");
+        // La caja de la cuenta atrás oscurece el fondo; dentro hay texto blanco.
+        let (tx, ty) = (w - 10 - (cw * 0.5) as u32, h - 10 - (chh * 0.5) as u32);
+        assert!(px(tx + 30, ty + 4)[0] < 200, "fondo de la cuenta atrás: {:?}", px(tx + 30, ty + 4));
+        assert!(white(tx, ty, w - 10, h - 10) > 50, "texto de la cuenta atrás");
         let _ = std::fs::remove_dir_all(dir);
     }
 
