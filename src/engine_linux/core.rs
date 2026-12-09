@@ -6,7 +6,9 @@
 //! destinos RTMP con el `Broadcaster` de Midulive. La pantalla llega del portal
 //! de Wayland por PipeWire (`capture.rs`); el micro y el audio del sistema, de
 //! PipeWire, y se mezclan y codifican en AAC con el mezclador de Midulive.
-//! Todavía sin lienzo vertical, sin grabación ni Enhanced Broadcasting.
+//! El mismo codificador alimenta la emisión y la grabación en MP4 (el escritor
+//! de Midulive) a través de un `Hub`. Todavía sin lienzo vertical ni Enhanced
+//! Broadcasting.
 
 use super::audio::Mixer;
 use super::capture::ScreenCapture;
@@ -16,7 +18,9 @@ use super::gpu_compositor::GpuCompositor;
 use super::enhanced::EnhancedState;
 use super::flv::{self, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
+use super::flv::MediaPacket;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers};
+use super::recorder::Recorder;
 use super::sys::PixelBuffer;
 use super::video_encoder::{KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKind, TransitionSettings, VideoSettings};
@@ -86,12 +90,54 @@ pub enum FrameHealth {
     Ok,
 }
 
-/// La emisión en curso: su codificador y su reparto.
+/// Reparte lo codificado (vídeo y audio) a la emisión y a la grabación.
+#[derive(Default)]
+struct Hub {
+    headers: Mutex<Headers>,
+    broadcaster: RwLock<Option<Broadcaster>>,
+    recorder: RwLock<Option<Recorder>>,
+}
+
+impl Hub {
+    fn push(&self, pkt: &MediaPacket) {
+        if pkt.header {
+            self.headers.lock().update(pkt);
+        }
+        if let Some(b) = self.broadcaster.read().as_ref() {
+            b.push(pkt);
+        }
+        // El grabador sólo toma la pista 0 (48 kHz), no la de 44,1 kHz.
+        if let Some(r) = self.recorder.read().as_ref() {
+            r.push(pkt);
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.broadcaster.read().is_none() && self.recorder.read().is_none()
+    }
+
+    /// Tras instalar un reparto o una grabación con una copia de las cabeceras,
+    /// le pasa las que llegaron entre la copia y la instalación.
+    fn sync_headers(&self) {
+        let headers = self.headers.lock().clone();
+        if let Some(b) = self.broadcaster.read().as_ref() {
+            b.adopt_headers(&headers);
+        }
+        if let Some(r) = self.recorder.read().as_ref() {
+            for pkt in headers.video.iter().chain(&headers.audio) {
+                r.push(pkt);
+            }
+        }
+    }
+}
+
+/// El codificador en marcha (mientras se emite o se graba) y su reparto.
 struct Session {
     started: Instant,
     encoder: Arc<VideoEncoder>,
-    broadcaster: Arc<RwLock<Option<Broadcaster>>>,
-    bitrate_kbps: u32,
+    hub: Arc<Hub>,
+    info: StreamInfo,
+    request_keyframe: KeyframeRequester,
 }
 
 /// La captura de pantalla: una sola sesión del portal para todas las fuentes
@@ -125,6 +171,10 @@ struct Inner {
     preview: Mutex<Option<PixelBuffer>>,
     preview_tx: async_channel::Sender<()>,
     session: Mutex<Option<Session>>,
+    stream_started: Mutex<Option<Instant>>,
+    record_started: Mutex<Option<Instant>>,
+    last_record_path: Mutex<Option<PathBuf>>,
+    last_record_error: Mutex<Arc<Mutex<Option<String>>>>,
     output_workers: OutputWorkers,
     render_fps_x100: AtomicU32,
     frames_lagged: AtomicU64,
@@ -153,6 +203,10 @@ impl Engine {
             preview: Mutex::default(),
             preview_tx: tx,
             session: Mutex::default(),
+            stream_started: Mutex::default(),
+            record_started: Mutex::default(),
+            last_record_path: Mutex::default(),
+            last_record_error: Mutex::default(),
             output_workers: OutputWorkers::default(),
             render_fps_x100: AtomicU32::new(0),
             frames_lagged: AtomicU64::new(0),
@@ -346,11 +400,91 @@ impl Engine {
     }
 
     pub fn is_streaming(&self) -> bool {
-        self.inner.session.lock().is_some()
+        self.inner.stream_started.lock().is_some()
     }
 
     pub fn is_recording(&self) -> bool {
-        false
+        self.inner.record_started.lock().is_some()
+    }
+
+    /// Arranca el codificador y el audio si no lo están (para emitir o grabar)
+    /// e instala la salida con `install`. En una sesión nueva se instala antes
+    /// de publicarla: el hilo de render no codifica nada hasta entonces, así
+    /// que la salida recibe el primer keyframe (el driver iHD no deja forzar
+    /// otro durante el primer GOP).
+    fn with_session<R>(
+        &self, config: &Config, install: impl FnOnce(&Arc<Hub>, &StreamInfo, &KeyframeRequester) -> Result<R>,
+    ) -> Result<R> {
+        let mut guard = self.inner.session.lock();
+        if let Some(s) = guard.as_ref() {
+            let result = install(&s.hub, &s.info, &s.request_keyframe);
+            if result.is_ok() {
+                (s.request_keyframe)(None, super::video_encoder::KeyframeNeed::Now);
+            }
+            return result;
+        }
+        let video = config.video.clone();
+        *self.inner.video.lock() = video.clone();
+        let info = StreamInfo {
+            width: video.width,
+            height: video.height,
+            fps: video.fps,
+            video_kbps: config.output.video_bitrate_kbps,
+            audio_kbps: config.output.audio_bitrate_kbps,
+            hevc: false,
+        };
+        let hub = Arc::new(Hub::default());
+        hub.headers.lock().update(&flv::metadata_packet(&info));
+        let to_hub = hub.clone();
+        let encoder = VideoEncoder::start(
+            &VideoEncoderConfig {
+                width: video.width,
+                height: video.height,
+                fps: video.fps,
+                bitrate_kbps: info.video_kbps,
+                keyframe_interval_sec: config.output.keyframe_interval_sec,
+            },
+            Box::new(move |pkt| to_hub.push(&pkt)),
+        )?;
+        let weak = Arc::downgrade(&encoder);
+        let request_keyframe: KeyframeRequester = Arc::new(move |_, need| {
+            if let Some(encoder) = weak.upgrade() {
+                encoder.request(need);
+            }
+        });
+        // El audio marca el inicio: sus tiempos y los del vídeo cuentan desde aquí.
+        let to_hub = hub.clone();
+        let started = match self.inner.mixer.start_encoding(info.audio_kbps, Box::new(move |pkt| to_hub.push(&pkt))) {
+            Ok(started) => started,
+            Err(e) => {
+                encoder.stop();
+                return Err(e);
+            }
+        };
+        match install(&hub, &info, &request_keyframe) {
+            Ok(result) => {
+                *guard = Some(Session { started, encoder, hub, info, request_keyframe });
+                Ok(result)
+            }
+            Err(e) => {
+                drop(guard);
+                self.inner.mixer.stop_encoding();
+                encoder.stop();
+                Err(e)
+            }
+        }
+    }
+
+    /// Para el codificador y el audio si ya no hay emisión ni grabación.
+    fn end_idle_session(&self) {
+        let mut guard = self.inner.session.lock();
+        if !guard.as_ref().is_some_and(|s| s.hub.idle()) {
+            return;
+        }
+        let Some(session) = guard.take() else { return };
+        drop(guard);
+        self.inner.mixer.stop_encoding();
+        session.encoder.stop();
     }
 
     pub fn start_stream(&self, config: &Config) -> Result<()> {
@@ -377,82 +511,34 @@ impl Engine {
             super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         }
 
-        let video = config.video.clone();
-        *self.inner.video.lock() = video.clone();
-        let bitrate_kbps = config.output.video_bitrate_kbps;
-        let broadcaster: Arc<RwLock<Option<Broadcaster>>> = Arc::default();
-        let to_outputs = broadcaster.clone();
-        let encoder = VideoEncoder::start(
-            &VideoEncoderConfig {
-                width: video.width,
-                height: video.height,
-                fps: video.fps,
-                bitrate_kbps,
-                keyframe_interval_sec: config.output.keyframe_interval_sec,
-            },
-            Box::new(move |pkt| {
-                if let Some(b) = to_outputs.read().as_ref() {
-                    b.push(&pkt);
+        let workers = self.inner.output_workers.clone();
+        let mixer = self.inner.mixer.clone();
+        let (info_video, info_fps, size, audio_kbps) = self.with_session(config, |hub, info, request_keyframe| {
+            let options = BroadcastOptions {
+                hevc: false,
+                auto_reconnect: config.output.auto_reconnect,
+                max_reconnect_attempts: None,
+                video_tracks: 1,
+            };
+            let headers = hub.headers.lock().clone();
+            *hub.broadcaster.write() = Some(Broadcaster::start(workers, &main, options, headers, request_keyframe.clone()));
+            hub.sync_headers();
+            // Destinos que piden otra frecuencia (Instagram, 44,1 kHz): una codificación más.
+            let mut rates: Vec<u32> = main.iter().map(|d| d.platform.audio_rate()).filter(|r| *r != 48_000).collect();
+            rates.dedup();
+            for rate in rates {
+                let to_hub = hub.clone();
+                if let Err(e) = mixer.add_rate(rate, info.audio_kbps, Box::new(move |pkt| to_hub.push(&pkt))) {
+                    log::warn!("Sin audio a {rate} Hz: {e:#}");
                 }
-            }),
-        )?;
-        let weak = Arc::downgrade(&encoder);
-        let request_keyframe: KeyframeRequester = Arc::new(move |_, need| {
-            if let Some(encoder) = weak.upgrade() {
-                encoder.request(need);
             }
-        });
-        let options = BroadcastOptions {
-            hevc: false,
-            auto_reconnect: config.output.auto_reconnect,
-            max_reconnect_attempts: None,
-            video_tracks: 1,
-        };
-        let b = Broadcaster::start(self.inner.output_workers.clone(), &main, options, Headers::default(), request_keyframe);
-        b.push(&flv::metadata_packet(&StreamInfo {
-            width: video.width,
-            height: video.height,
-            fps: video.fps,
-            video_kbps: bitrate_kbps,
-            audio_kbps: config.output.audio_bitrate_kbps,
-            hevc: false,
-        }));
-        *broadcaster.write() = Some(b);
-
-        // El audio marca el inicio: sus tiempos y los del vídeo cuentan desde aquí.
-        let audio_out = |broadcaster: &Arc<RwLock<Option<Broadcaster>>>| -> super::audio::AudioSinkFn {
-            let broadcaster = broadcaster.clone();
-            Box::new(move |pkt| {
-                if let Some(b) = broadcaster.read().as_ref() {
-                    b.push(&pkt);
-                }
-            })
-        };
-        let audio_kbps = config.output.audio_bitrate_kbps;
-        let started = match self.inner.mixer.start_encoding(audio_kbps, audio_out(&broadcaster)) {
-            Ok(started) => started,
-            Err(e) => {
-                encoder.stop();
-                if let Some(b) = broadcaster.write().take() {
-                    b.stop();
-                }
-                return Err(e);
-            }
-        };
-        // Destinos que piden otra frecuencia (Instagram, 44,1 kHz): una codificación más.
-        let mut rates: Vec<u32> = main.iter().map(|d| d.platform.audio_rate()).filter(|r| *r != 48_000).collect();
-        rates.dedup();
-        for rate in rates {
-            if let Err(e) = self.inner.mixer.add_rate(rate, audio_kbps, audio_out(&broadcaster)) {
-                log::warn!("Sin audio a {rate} Hz: {e:#}");
-            }
-        }
-
-        *self.inner.session.lock() = Some(Session { started, encoder, broadcaster, bitrate_kbps });
+            Ok((info.video_kbps, info.fps, (info.width, info.height), info.audio_kbps))
+        })?;
+        *self.inner.stream_started.lock() = Some(Instant::now());
         let names: Vec<&str> = main.iter().map(|d| d.name.as_str()).collect();
         log::info!(
             "Emisión iniciada: {} · {}×{}@{} · {} kbps · audio {} kbps",
-            names.join(", "), video.width, video.height, video.fps, bitrate_kbps, audio_kbps,
+            names.join(", "), size.0, size.1, info_fps, info_video, audio_kbps,
         );
         Ok(())
     }
@@ -558,7 +644,7 @@ impl Engine {
             bail!(tr("El lienzo vertical todavía no funciona en Linux", "The vertical canvas doesn't work on Linux yet"));
         }
         if let Some(session) = self.inner.session.lock().as_ref()
-            && let Some(b) = session.broadcaster.write().as_mut()
+            && let Some(b) = session.hub.broadcaster.write().as_mut()
         {
             b.add(&dest.for_stream());
         }
@@ -567,32 +653,71 @@ impl Engine {
 
     pub fn remove_destination(&self, id: u64) {
         if let Some(session) = self.inner.session.lock().as_ref()
-            && let Some(b) = session.broadcaster.write().as_mut()
+            && let Some(b) = session.hub.broadcaster.write().as_mut()
         {
             b.remove(id);
         }
     }
 
+    /// Vuelve a alinear el audio con el vídeo en los destinos (botón del
+    /// directo). La imagen se retoma en el siguiente keyframe.
     pub fn resync_stream(&self) -> bool {
-        false
+        if !self.is_streaming() {
+            return false;
+        }
+        let guard = self.inner.session.lock();
+        let Some(session) = guard.as_ref() else { return false };
+        let now = Instant::now();
+        let cutoff = now.saturating_duration_since(session.started).as_millis() as u32;
+        let requested = session.hub.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff));
+        if requested {
+            self.inner.mixer.resync(now);
+        }
+        requested
     }
 
     pub fn stop_stream(&self) {
-        let Some(session) = self.inner.session.lock().take() else { return };
-        self.inner.mixer.stop_encoding();
-        session.encoder.stop();
-        if let Some(b) = session.broadcaster.write().take() {
+        let Some(started) = self.inner.stream_started.lock().take() else { return };
+        let hub = self.inner.session.lock().as_ref().map(|s| s.hub.clone());
+        if let Some(b) = hub.and_then(|h| h.broadcaster.write().take()) {
             b.stop();
         }
-        log::info!("Emisión detenida tras {} s", session.started.elapsed().as_secs());
+        self.end_idle_session();
+        log::info!("Emisión detenida tras {} s", started.elapsed().as_secs());
     }
 
-    pub fn start_record(&self, _config: &Config) -> Result<PathBuf> {
-        bail!(tr("Grabar todavía no funciona en Linux", "Recording doesn't work on Linux yet"));
+    /// Graba el lienzo principal en MP4 (H.264 + AAC) en la carpeta de los
+    /// ajustes. Si ya se emite, comparte el codificador de la emisión.
+    pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
+        if !self.inner.running.load(Ordering::Relaxed) {
+            bail!(tr("Midulive se está cerrando", "Midulive is closing"));
+        }
+        if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
+            return Ok(path);
+        }
+        let workers = &self.inner.output_workers;
+        let (path, error) = self.with_session(config, |hub, info, request_keyframe| {
+            let headers = hub.headers.lock().clone();
+            let recorder = Recorder::start(&config.output.record_dir, copy_info(info), headers, request_keyframe.clone(), workers)?;
+            let out = (recorder.path.clone(), recorder.error.clone());
+            *hub.recorder.write() = Some(recorder);
+            hub.sync_headers();
+            Ok(out)
+        })?;
+        *self.inner.last_record_error.lock() = error;
+        *self.inner.record_started.lock() = Some(Instant::now());
+        *self.inner.last_record_path.lock() = Some(path.clone());
+        log::info!("Grabando en {}", path.display());
+        Ok(path)
     }
 
     pub fn stop_record(&self) -> Option<PathBuf> {
-        None
+        let hub = self.inner.session.lock().as_ref().map(|s| s.hub.clone());
+        // Al soltar el grabador se cierra su canal: su hilo drena la cola y cierra el MP4.
+        let path = hub.and_then(|h| h.recorder.write().take()).map(|r| r.path);
+        *self.inner.record_started.lock() = None;
+        self.end_idle_session();
+        path
     }
 
     pub fn levels(&self) -> Levels {
@@ -616,13 +741,23 @@ impl Engine {
             frames_lagged: self.inner.frames_lagged.load(Ordering::Relaxed),
             ..Stats::default()
         };
-        if let Some(session) = self.inner.session.lock().as_ref() {
+        if let Some(started) = *self.inner.stream_started.lock() {
             stats.streaming = true;
-            stats.stream_secs = session.started.elapsed().as_secs();
+            stats.stream_secs = started.elapsed().as_secs();
+        }
+        if let Some(started) = *self.inner.record_started.lock() {
+            stats.recording = true;
+            stats.record_secs = started.elapsed().as_secs();
+        }
+        stats.record_error = self.inner.last_record_error.lock().lock().clone();
+        if let Some(session) = self.inner.session.lock().as_ref() {
             stats.frames_encoded = session.encoder.frames_encoded.load(Ordering::Relaxed);
-            stats.bitrates =
-                vec![CanvasBitrate { canvas: Canvas::Main, current: session.bitrate_kbps, target: session.bitrate_kbps }];
-            if let Some(b) = session.broadcaster.read().as_ref() {
+            let kbps = session.info.video_kbps;
+            stats.bitrates = vec![CanvasBitrate { canvas: Canvas::Main, current: kbps, target: kbps }];
+            if let Some(r) = session.hub.recorder.read().as_ref() {
+                stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+            }
+            if let Some(b) = session.hub.broadcaster.read().as_ref() {
                 stats.dests = b
                     .statuses()
                     .iter()
@@ -646,6 +781,7 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.stop_stream();
+        self.stop_record();
         self.inner.running.store(false, Ordering::Release);
         self.inner.screen.lock().capture = None;
         *self.inner.audio.lock() = AudioSessions::default();
@@ -774,3 +910,8 @@ mod test_server {
 }
 #[cfg(test)]
 pub(crate) use test_server::fake_server;
+
+/// `StreamInfo` (de `flv.rs`, compartido con macOS) no es `Clone`.
+fn copy_info(info: &StreamInfo) -> StreamInfo {
+    StreamInfo { ..*info }
+}

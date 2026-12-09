@@ -307,6 +307,7 @@ const CHECKPOINT_SMALL: u64 = 256 * 1024;
 
 // ---------- MP4 ----------
 
+#[path = "recorder/index.rs"]
 mod index;
 use index::{Boxes, Runs, Table};
 
@@ -1117,6 +1118,7 @@ mod tests {
     /// SPS) en el mismo MP4. `MIDULIVE_MP4_OUT` guarda el archivo para
     /// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
     #[test]
+    #[cfg(target_os = "macos")]
     #[ignore = "VideoToolbox; deja el MP4 en MIDULIVE_MP4_OUT"]
     fn codec_change_mid_recording_with_real_encoders() {
         use crate::config::{EncoderKind, H264Profile, RateControl};

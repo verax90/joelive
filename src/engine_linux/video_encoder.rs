@@ -42,9 +42,8 @@ pub struct VideoEncoder {
     src: gst_app::AppSrc,
     appsink: gst_app::AppSink,
     keyframe_now: AtomicBool,
-    /// Fotogramas del primer GOP (en él no se fuerza ningún keyframe: ver `push_bgra`).
-    gop_frames: u64,
-    pushed: AtomicU64,
+    /// Si se atienden las peticiones de keyframe (no con VA-API: ver `push_bgra`).
+    forced_keyframes: bool,
     /// Qué codificador se usa, para el log y la barra de estado.
     pub label: &'static str,
     pub frames_encoded: Arc<AtomicU64>,
@@ -78,6 +77,8 @@ impl VideoEncoder {
                 "No hay codificador H.264: instala gstreamer1.0-plugins-bad (VA-API) o gstreamer1.0-plugins-ugly (x264)"
             ));
         };
+        // JOELIVE_FORCE_KEYFRAMES=1 los fuerza también con VA-API (para probar otros drivers).
+        let forced_keyframes = !label.contains("VA-API") || std::env::var_os("JOELIVE_FORCE_KEYFRAMES").is_some();
         let description = format!(
             "appsrc name=src is-live=true format=time max-bytes=0 max-buffers=3 leaky-type=downstream \
                caps=video/x-raw,format=BGRA,width={w},height={h},framerate={fps}/1 ! \
@@ -152,8 +153,7 @@ impl VideoEncoder {
             src,
             appsink,
             keyframe_now: AtomicBool::new(false),
-            gop_frames: u64::from(gop),
-            pushed: AtomicU64::new(0),
+            forced_keyframes,
             label,
             frames_encoded,
         }))
@@ -162,12 +162,12 @@ impl VideoEncoder {
     /// Codifica un fotograma BGRA del lienzo. `pts_ns` cuenta desde el inicio
     /// de la emisión. Nunca bloquea: si la GPU va atrasada, appsrc descarta.
     pub fn push_bgra(&self, bgra: Vec<u8>, pts_ns: u64, duration_ns: u64) {
-        // El driver iHD de Intel (26.4) falla con «vaEndPicture: internal encoding
-        // error» si se fuerza un IDR durante el primer GOP (cuenta en fotogramas,
-        // no en tiempo), y el pipeline se para. La petición espera hasta entonces:
-        // el destino arranca en el siguiente keyframe, como al conectarse.
-        let pushed = self.pushed.fetch_add(1, Ordering::Relaxed);
-        if pushed >= self.gop_frames && self.keyframe_now.swap(false, Ordering::AcqRel) {
+        // Con vah264enc + iHD (26.4), forzar un IDR a mitad de GOP o rompe el
+        // codificador («vaEndPicture: internal encoding error», el vídeo se para)
+        // o se ignora, según el fotograma (medido: fotograma 45 rompe, 30 y 60 se
+        // ignoran). Así que con VA-API no se fuerza: quien se une o se reconecta
+        // espera al siguiente keyframe natural (como mucho un GOP).
+        if self.forced_keyframes && self.keyframe_now.swap(false, Ordering::AcqRel) {
             // Hacia arriba desde el final: lo atiende el codificador en el siguiente frame.
             let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
             if !self.appsink.send_event(event) {

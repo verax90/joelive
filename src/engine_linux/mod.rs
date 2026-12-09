@@ -20,6 +20,8 @@ pub mod gpu;
 pub mod gpu_compositor;
 #[path = "../engine/output.rs"]
 pub mod output;
+#[path = "../engine/recorder.rs"]
+pub mod recorder;
 #[path = "../engine/rtmp.rs"]
 pub mod rtmp;
 pub mod sys;
