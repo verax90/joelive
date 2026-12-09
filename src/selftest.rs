@@ -356,7 +356,15 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+/// Joelive: guardar el preview como PNG en Linux llegará con el compositor.
+#[cfg(not(target_os = "macos"))]
+fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
+    let _ = frame;
+    eprintln!("no se pudo guardar {path}: todavía no disponible en Linux");
+}
+
 /// Guarda un frame (NV12 o BGRA) como PNG.
+#[cfg(target_os = "macos")]
 fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
     let Some(frame) = frame else {
         eprintln!("sin frame para {path}");

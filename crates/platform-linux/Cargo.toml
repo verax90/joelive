@@ -1,0 +1,10 @@
+[package]
+name = "joelive-platform-linux"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Joelive: la capa de sistema de Linux, con la misma API que `midulive-platform` usa la app."
+publish = false
+
+[dependencies]
+log = "0.4.35"

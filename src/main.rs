@@ -5,9 +5,15 @@
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
 
+// Joelive: en Linux, `platform` es crates/platform-linux (misma API que la de macOS).
+#[cfg(target_os = "linux")]
+extern crate platform_linux as platform;
+
 #[macro_use]
 mod i18n;
 mod config;
+// Joelive: en Linux el motor es otro (src/engine_linux), con la misma API para la UI.
+#[cfg_attr(target_os = "linux", path = "engine_linux/mod.rs")]
 mod engine;
 mod logging;
 mod obs_import;
@@ -28,16 +34,19 @@ fn main() {
     // modo (`cargo run`, terminal), el proceso se reemplaza a sí mismo con ella
     // (`exec`, mismo PID): cambiar el entorno en marcha no es seguro, porque los
     // frameworks del sistema ya han creado hilos que podrían leerlo a la vez.
-    if std::env::var_os("Malloc").is_none() {
+    if cfg!(target_os = "macos") && std::env::var_os("Malloc").is_none() {
         relaunch_with_env("Malloc", "1");
     }
     logging::init();
+    #[cfg(target_os = "macos")]
     log::info!(
         "Midulive {} · macOS {} · {}",
         env!("CARGO_PKG_VERSION"),
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
+    #[cfg(target_os = "linux")]
+    log::info!("Joelive {} · Linux", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--import-obs") {
         std::process::exit(obs_import::cli(&args));
@@ -47,11 +56,20 @@ fn main() {
         // (AVFoundation lo necesita para entregar muestras).
         std::thread::spawn(move || std::process::exit(selftest::run(&args)));
         // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+            }
+            objc2_core_foundation::CFRunLoop::run();
         }
-        objc2_core_foundation::CFRunLoop::run();
+        // Joelive: en Linux no hay run loop que atender; el hilo de la prueba sale con exit().
+        #[cfg(target_os = "linux")]
+        loop {
+            std::thread::park();
+        }
+        #[allow(unreachable_code)]
         return;
     }
     ui::run();

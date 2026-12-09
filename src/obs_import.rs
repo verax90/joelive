@@ -68,6 +68,12 @@ impl Machine for System {
     fn image_size(&self, path: &str) -> Option<(f32, f32)> {
         crate::engine::compositor::image_size(path)
     }
+    // Joelive: medir vídeos en Linux llegará con la reproducción de vídeo.
+    #[cfg(not(target_os = "macos"))]
+    fn video_size(&self, _path: &str) -> Option<(f32, f32)> {
+        None
+    }
+    #[cfg(target_os = "macos")]
     fn video_size(&self, path: &str) -> Option<(f32, f32)> {
         if !Path::new(path).is_file() {
             return None;
@@ -85,6 +91,13 @@ impl Machine for System {
     }
 }
 
+/// Joelive: en Wayland las pantallas se eligen en el portal; no hay lista que casar.
+#[cfg(not(target_os = "macos"))]
+fn system_displays() -> Vec<ObsDisplay> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 

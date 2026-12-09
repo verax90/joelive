@@ -93,6 +93,9 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
+    #[cfg(target_os = "linux")]
+    let (os_version_string, release) = (linux_os_version(), "unknown");
+    #[cfg(target_os = "macos")]
     let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
         let info = objc2_foundation::NSProcessInfo::processInfo();
         let version = info.operatingSystemVersion();
@@ -350,6 +353,16 @@ fn with_config_id(key: &str, user_key: &str, config_id: &str) -> String {
         params.push(&id_param);
     }
     if params.is_empty() { base.to_string() } else { format!("{base}?{}", params.join("&")) }
+}
+
+/// Joelive: «Ubuntu 24.04.4 LTS», de /etc/os-release.
+#[cfg(target_os = "linux")]
+fn linux_os_version() -> String {
+    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim_matches('"').to_string())
+        .unwrap_or_else(|| "Linux".into())
 }
 
 fn sysctl_string(name: &str) -> Option<String> {

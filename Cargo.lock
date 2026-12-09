@@ -3555,6 +3555,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "joelive-platform-linux"
+version = "0.1.0"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3951,6 +3958,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
+ "joelive-platform-linux",
  "log",
  "midulive-platform",
  "objc2 0.6.5",

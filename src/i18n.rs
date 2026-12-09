@@ -77,6 +77,16 @@ macro_rules! trf {
 
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
+#[cfg(target_os = "linux")]
+fn system_prefers_english() -> bool {
+    // Joelive: LANGUAGE es una lista ("es:en"); si no, LC_ALL, LC_MESSAGES o LANG ("es_ES.UTF-8").
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let list = var("LANGUAGE").or_else(|| var("LC_ALL")).or_else(|| var("LC_MESSAGES")).or_else(|| var("LANG"));
+    let list = list.unwrap_or_default();
+    prefers_english(list.split(':'))
+}
+
+#[cfg(target_os = "macos")]
 fn system_prefers_english() -> bool {
     objc2::rc::autoreleasepool(|_| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();

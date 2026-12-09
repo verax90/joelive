@@ -325,11 +325,16 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
+                let probe = || {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
-                });
+                };
+                #[cfg(target_os = "macos")]
+                objc2::rc::autoreleasepool(|_| probe());
+                // Joelive: fuera de macOS no hay autoreleasepool.
+                #[cfg(not(target_os = "macos"))]
+                probe();
                 probing.store(false, std::sync::atomic::Ordering::Release);
             })
             .detach();
@@ -2477,7 +2482,11 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        // Joelive: en Linux el preview se pintará como imagen (fase 4).
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        #[cfg(not(target_os = "macos"))]
+                                        let _ = (rect, frame);
                                     }
                                 }
                                 if rects.len() > 1 {
