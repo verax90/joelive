@@ -176,6 +176,97 @@ pub struct Frames {
     pub screen: Option<Frame>,
     /// Por id de cámara (ruta del dispositivo; vacío = la primera).
     pub cameras: HashMap<String, Frame>,
+    /// El mensaje del chat que se pinta en las fuentes «Chat individual».
+    pub chat: Option<ShownChat>,
+}
+
+/// Un mensaje del chat en pantalla y su momento de la animación.
+pub struct ShownChat {
+    pub message: Arc<crate::config::ChatHighlight>,
+    pub pose: ChatPose,
+    /// El actual (no uno que se está yendo): sobre él va la X de la interfaz.
+    pub current: bool,
+}
+
+/// Lo que tarda en entrar un mensaje del chat y en irse (los de Midulive).
+const CHAT_ENTRANCE: Duration = Duration::from_millis(700);
+const CHAT_EXIT: Duration = Duration::from_millis(300);
+
+/// Momento de la animación de un mensaje: cuánto le falta por subir (de 1,
+/// abajo del todo, a 0, en su sitio) y su opacidad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatPose {
+    pub drop: f32,
+    pub opacity: f32,
+}
+
+impl ChatPose {
+    const RESTED: Self = Self { drop: 0.0, opacity: 1.0 };
+
+    /// Sube como un muelle sin rebote y aparece del todo en el primer tercio.
+    fn entering(elapsed: Duration) -> Self {
+        const STIFFNESS: f32 = 8.0;
+        let t = elapsed.as_secs_f32() / CHAT_ENTRANCE.as_secs_f32();
+        if t >= 1.0 {
+            return Self::RESTED;
+        }
+        let spring = |t: f32| (1.0 + STIFFNESS * t) * (-STIFFNESS * t).exp();
+        Self { drop: (spring(t) - spring(1.0)) / (1.0 - spring(1.0)), opacity: ease(t * 3.0) }
+    }
+
+    /// Baja y se desvanece desde donde estuviera; `None` cuando ya se ha ido.
+    fn leaving(self, elapsed: Duration) -> Option<Self> {
+        let t = elapsed.as_secs_f32() / CHAT_EXIT.as_secs_f32();
+        (t < 1.0).then(|| Self { drop: self.drop + (1.0 - self.drop) * t * t, opacity: self.opacity * (1.0 - ease(t)) })
+    }
+}
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// El mensaje del chat destacado: el actual (desde cuándo entra) y el que se va.
+#[derive(Default)]
+struct ChatState {
+    current: Option<Arc<crate::config::ChatHighlight>>,
+    since: Option<Instant>,
+    leaving: Option<(Arc<crate::config::ChatHighlight>, Instant, ChatPose)>,
+}
+
+impl ChatState {
+    fn entrance(&self, now: Instant) -> ChatPose {
+        self.since.map_or(ChatPose::RESTED, |since| ChatPose::entering(now.saturating_duration_since(since)))
+    }
+
+    /// Cambia el mensaje. Si es otro, el anterior se va y el nuevo entra cuando
+    /// deja el sitio; si es el mismo (p. ej. llega su avatar), no se anima.
+    fn set(&mut self, chat: Option<Arc<crate::config::ChatHighlight>>, now: Instant) {
+        let same_message = matches!((&self.current, &chat), (Some(old), Some(new)) if old.key == new.key);
+        if self.current != chat && !same_message {
+            let pose = self.entrance(now);
+            if let Some(old) = self.current.take().filter(|_| pose.opacity > 0.0) {
+                self.leaving = Some((old, now, pose));
+            }
+            let free = self.leaving.as_ref().map_or(now, |(_, since, _)| now.max(*since + CHAT_EXIT));
+            self.since = chat.is_some().then_some(free);
+        }
+        self.current = chat;
+    }
+
+    /// El que toca pintar: el que se está yendo o, en cuanto deja el sitio, el actual.
+    fn shown(&self, now: Instant) -> Option<ShownChat> {
+        if let Some((message, since, from)) = &self.leaving
+            && let Some(pose) = from.leaving(now.saturating_duration_since(*since))
+        {
+            return Some(ShownChat { message: message.clone(), pose, current: false });
+        }
+        let message = self.current.clone()?;
+        if self.since.is_some_and(|since| now < since) {
+            return None;
+        }
+        Some(ShownChat { message, pose: self.entrance(now), current: true })
+    }
 }
 
 #[derive(Default)]
@@ -190,6 +281,9 @@ const PREVIEW_IDLE: Duration = Duration::from_millis(1500);
 struct Inner {
     mixer: Arc<Mixer>,
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
+    chat: Mutex<ChatState>,
+    /// Dónde ha quedado el mensaje actual en el lienzo (para la X de la interfaz).
+    chat_rect: Mutex<Option<(f32, f32, f32, f32)>>,
     gpu: Mutex<GpuSampler>,
     scene: Mutex<Arc<Scene>>,
     transition: Mutex<TransitionSettings>,
@@ -225,6 +319,8 @@ impl Engine {
         let inner = Inner {
             mixer: Mixer::start(),
             chat_messages: Mutex::default(),
+            chat: Mutex::default(),
+            chat_rect: Mutex::default(),
             gpu: Mutex::default(),
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             transition: Mutex::new(config.transition),
@@ -267,7 +363,13 @@ impl Engine {
         self.inner.chat_messages.lock().clone()
     }
 
-    pub fn set_chat_highlight(&self, _chat: Option<crate::config::ChatHighlight>) {}
+    /// Muestra (o quita) un mensaje del chat en las fuentes «Chat individual».
+    pub fn set_chat_highlight(&self, chat: Option<crate::config::ChatHighlight>) {
+        self.inner.chat.lock().set(chat.map(Arc::new), Instant::now());
+        if self.inner.chat.lock().current.is_none() {
+            *self.inner.chat_rect.lock() = None;
+        }
+    }
 
     pub fn set_twitch_alert(&self, _alert: Option<crate::config::TwitchAlert>) {}
 
@@ -507,8 +609,11 @@ impl Engine {
         self.inner.preview_visible()
     }
 
-    pub fn chat_rect(&self, _canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
-        None
+    pub fn chat_rect(&self, canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
+        if canvas != Canvas::Main {
+            return None;
+        }
+        *self.inner.chat_rect.lock()
     }
 
     pub fn native_size(&self, _source_id: u64) -> Option<(f32, f32)> {
@@ -697,6 +802,7 @@ impl Engine {
                             _ => None,
                         })
                         .collect(),
+                    chat: inner.chat.lock().shown(Instant::now()),
                 };
                 let screen = frames.screen.as_ref();
                 if !gpu_tried && std::env::var_os("JOELIVE_CPU_COMPOSITOR").is_some() {
@@ -723,6 +829,9 @@ impl Engine {
                 let frame = match composed {
                     Some(Ok(frame)) => {
                         gpu_errors = 0;
+                        if let Some(g) = gpu.as_ref() {
+                            *inner.chat_rect.lock() = g.chat_rect;
+                        }
                         frame
                     }
                     other => {

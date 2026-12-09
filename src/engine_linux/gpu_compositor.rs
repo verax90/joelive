@@ -78,6 +78,8 @@ enum TexKey {
     Incoming,
     /// Tarjeta de cuenta atrás: texto y estilo.
     Card(String, String),
+    /// Tarjeta del chat: mensaje, si ya tiene avatar, emojis con imagen, ancho y tamaño.
+    Chat(u64, bool, usize, u32, u32),
 }
 
 /// La transición en curso: escena saliente, progreso (0..1) y tipo.
@@ -115,6 +117,8 @@ pub struct GpuCompositor {
     cards: std::collections::VecDeque<TexKey>,
     /// Nombre de la GPU, para la barra de estado y el log.
     pub adapter: String,
+    /// Dónde quedó el mensaje actual del chat en el último lienzo.
+    pub chat_rect: Option<(f32, f32, f32, f32)>,
     /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
     timings: Option<Timings>,
 }
@@ -260,6 +264,7 @@ impl GpuCompositor {
             target: None,
             textures: HashMap::new(),
             cards: Default::default(),
+            chat_rect: None,
             adapter: info.name.clone(),
             timings: std::env::var_os("JOELIVE_TIMINGS").map(|_| Timings::default()),
         };
@@ -422,9 +427,20 @@ impl GpuCompositor {
     /// sólo se guardan las últimas.
     fn ensure_card(&mut self, text: &str, style: &crate::config::CountdownStyle) -> TexKey {
         let key = TexKey::Card(text.to_string(), format!("{style:?}"));
+        self.ensure_transient(key, || super::text::countdown_card(text, style))
+    }
+
+    /// Tarjeta de un mensaje del chat (se redibuja si llegan su avatar o sus emojis).
+    fn ensure_chat(&mut self, chat: &crate::config::ChatHighlight, size: f32, wrap: f32) -> TexKey {
+        let emotes = chat.emotes.iter().filter(|(_, b)| !b.is_empty()).count();
+        let key = TexKey::Chat(chat.key, chat.avatar.is_some(), emotes, wrap.to_bits(), size.to_bits());
+        self.ensure_transient(key, || super::text::chat_card(chat, size, wrap))
+    }
+
+    /// Textura de algo que cambia a menudo (cuenta atrás, chat): se guardan las últimas.
+    fn ensure_transient(&mut self, key: TexKey, draw: impl FnOnce() -> Option<super::text::Bitmap>) -> TexKey {
         if !self.textures.contains_key(&key) {
-            let tex = super::text::countdown_card(text, style)
-                .map(|b| self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba));
+            let tex = draw().map(|b| self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba));
             self.textures.insert(key.clone(), tex);
             self.cards.push_back(key.clone());
             while self.cards.len() > 8 {
@@ -469,6 +485,29 @@ impl GpuCompositor {
                     let text = countdown.display_text(crate::config::now_ms());
                     self.ensure_card(&text, &countdown.style)
                 }
+                SourceKind::Chat(style) => {
+                    let Some(shown) = &frames.chat else { continue };
+                    let key = self.ensure_chat(&shown.message, style.size, source.w.max(120.0));
+                    let Some(Some(tex)) = self.textures.get(&key) else { continue };
+                    let (iw, ih) = (tex.width as f32, tex.height as f32);
+                    // Si no cabe en su rectángulo, se reduce; nunca se agranda.
+                    let fit = (layout.w / iw).min(layout.h / ih).min(1.0);
+                    let (w, h) = (iw * fit, ih * fit);
+                    // En horizontal, pegado abajo a la izquierda (crece hacia arriba);
+                    // en vertical, centrado.
+                    let (x, y) = if height > width {
+                        (layout.x + (layout.w - w) / 2.0, layout.y + (layout.h - h) / 2.0)
+                    } else {
+                        (layout.x, layout.y + layout.h - h)
+                    };
+                    if shown.current {
+                        self.chat_rect = Some((x, y, w, h));
+                    }
+                    let y = y + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
+                    let alpha = opacity * shown.pose.opacity;
+                    quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, key));
+                    continue;
+                }
                 _ => continue,
             };
             let Some(Some(tex)) = self.textures.get(&key) else { continue };
@@ -487,6 +526,7 @@ impl GpuCompositor {
         &mut self, scene: &Scene, transition: Transition<'_>, canvas: Canvas, width: u32, height: u32, frames: &Frames,
     ) -> Result<Vec<u8>> {
         let t0 = std::time::Instant::now();
+        self.chat_rect = None;
         self.ensure_target(width, height);
         if let Some(frame) = &frames.screen {
             self.update_frame(TexKey::Screen, frame);
@@ -719,5 +759,63 @@ mod tests {
         let late = at(&mut gpu, 0.75, TransitionKind::FadeToBlack);
         assert!(late[2] == 0 && late[0].abs_diff(128) <= 3, "desde negro, a medias: {late:?}");
         assert_eq!(px(&gpu.compose(&to, None, Canvas::Main, w, h, &Frames::default()).unwrap()), [255, 0, 0], "sin transición, la entrante");
+    }
+
+    /// Mensaje del chat: tarjeta abajo a la izquierda de su rectángulo, con
+    /// la inicial en el círculo, un emoji y el texto partido en líneas.
+    #[test]
+    fn chat_card_sits_at_the_bottom_left() {
+        let Ok(mut gpu) = GpuCompositor::new() else {
+            eprintln!("sin GPU con Vulkan: prueba omitida");
+            return;
+        };
+        let (w, h) = (960u32, 540u32);
+        let mut emote = Vec::new();
+        image::RgbaImage::from_pixel(28, 28, image::Rgba([255, 200, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut emote), image::ImageFormat::Png)
+            .unwrap();
+        let text = "Hola Joelive :) este mensaje es largo y tiene que partirse en varias líneas dentro de la tarjeta";
+        let at = text.find(":)").unwrap();
+        let message = crate::config::ChatHighlight {
+            key: 7,
+            name: "joedoe".into(),
+            color: 0x9146FF,
+            text: text.into(),
+            emotes: vec![(at..at + 2, std::sync::Arc::from(emote.into_boxed_slice()))],
+            ..Default::default()
+        };
+        let mut scene = Scene::new("chat");
+        scene.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x2E7D32 }, (w, h)));
+        let mut chat = Source::new("chat", SourceKind::Chat(crate::config::ChatOverlayStyle::default()), (w, h));
+        (chat.x, chat.y, chat.w, chat.h) = (40.0, 100.0, 560.0, 400.0);
+        scene.sources.push(chat);
+        let frames = Frames {
+            chat: Some(super::super::core::ShownChat {
+                message: std::sync::Arc::new(message),
+                pose: super::super::core::ChatPose { drop: 0.0, opacity: 1.0 },
+                current: true,
+            }),
+            ..Frames::default()
+        };
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        if let Some(png) = std::env::var_os("JOELIVE_TEST_PNG") {
+            let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
+        }
+        let (x, y, cw, chh) = gpu.chat_rect.expect("la tarjeta está colocada");
+        assert_eq!(x, 40.0, "pegada a la izquierda");
+        assert!((y + chh - 500.0).abs() < 0.5, "pegada abajo: {y} + {chh}");
+        assert!(cw <= 560.0 && chh > 150.0, "partida en varias líneas: {cw}×{chh}");
+        let px = |x: u32, y: u32| {
+            let at = ((y * w + x) * 4) as usize;
+            [out[at + 2], out[at + 1], out[at]]
+        };
+        let middle = px((x + 10.0) as u32, (y + chh / 2.0) as u32);
+        assert!(middle.iter().all(|c| *c < 60), "fondo oscuro de la tarjeta: {middle:?}");
+        let yellow = (y as u32..(y + chh) as u32)
+            .flat_map(|py| (x as u32..(x + cw) as u32).map(move |px| (px, py)))
+            .filter(|&(a, b)| { let [r, g, bl] = px(a, b); r > 240 && g > 180 && g < 220 && bl < 30 })
+            .count();
+        assert!(yellow > 300, "el emoji se ve ({yellow} píxeles)");
     }
 }
