@@ -80,6 +80,8 @@ enum TexKey {
     Card(String, String),
     /// Tarjeta del chat: mensaje, si ya tiene avatar, emojis con imagen, ancho y tamaño.
     Chat(u64, bool, usize, u32, u32),
+    /// Tarjeta de una alerta: alerta, si ya tiene avatar, emojis con imagen, ancho y estilo.
+    Alert(u64, bool, usize, u32, String),
 }
 
 /// La transición en curso: escena saliente, progreso (0..1) y tipo.
@@ -441,6 +443,13 @@ impl GpuCompositor {
         self.ensure_transient(key, || super::text::chat_card(chat, size, wrap))
     }
 
+    /// Tarjeta de una alerta de Twitch (se redibuja si llegan su avatar o sus emojis).
+    fn ensure_alert(&mut self, alert: &crate::config::TwitchAlert, style: &crate::config::TwitchAlertStyle, wrap: f32) -> TexKey {
+        let emotes = alert.emotes.iter().filter(|(_, b)| !b.is_empty()).count();
+        let key = TexKey::Alert(alert.key, alert.avatar.is_some(), emotes, wrap.to_bits(), format!("{style:?}"));
+        self.ensure_transient(key, || super::text::alert_card(alert, style, wrap))
+    }
+
     /// Textura de algo que cambia a menudo (cuenta atrás, chat): se guardan las últimas.
     fn ensure_transient(&mut self, key: TexKey, draw: impl FnOnce() -> Option<super::text::Bitmap>) -> TexKey {
         if !self.textures.contains_key(&key) {
@@ -508,6 +517,20 @@ impl GpuCompositor {
                         self.chat_rect = Some((x, y, w, h));
                     }
                     let y = y + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
+                    let alpha = opacity * shown.pose.opacity;
+                    quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, key));
+                    continue;
+                }
+                SourceKind::TwitchAlerts(style) => {
+                    let Some(shown) = frames.alert.as_ref().filter(|a| a.message.test || style.shows(a.message.event)) else { continue };
+                    let key = self.ensure_alert(&shown.message, style, source.w.max(160.0));
+                    let Some(Some(tex)) = self.textures.get(&key) else { continue };
+                    let (iw, ih) = (tex.width as f32, tex.height as f32);
+                    // Centrada en su rectángulo; si no cabe, se reduce.
+                    let fit = (layout.w / iw).min(layout.h / ih).min(1.0);
+                    let (w, h) = (iw * fit, ih * fit);
+                    let x = layout.x + (layout.w - w) / 2.0;
+                    let y = layout.y + (layout.h - h) / 2.0 + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
                     let alpha = opacity * shown.pose.opacity;
                     quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, key));
                     continue;
@@ -822,5 +845,52 @@ mod tests {
             .filter(|&(a, b)| { let [r, g, bl] = px(a, b); r > 240 && g > 180 && g < 220 && bl < 30 })
             .count();
         assert!(yellow > 300, "el emoji se ve ({yellow} píxeles)");
+    }
+
+    #[test]
+    fn twitch_alert_card_is_centered_and_test_alerts_follow_the_filter() {
+        let Ok(mut gpu) = GpuCompositor::new() else { return };
+        let (w, h) = (960u32, 540u32);
+        let alert = crate::config::TwitchAlert {
+            key: 3,
+            event: crate::config::TwitchAlertEvent::Subscription,
+            name: "joedoe".into(),
+            color: 0xFF4500,
+            title: "Suscripción de nivel 1 · 5 meses".into(),
+            text: "¡Gracias por los directos!".into(),
+            ..Default::default()
+        };
+        let mut scene = Scene::new("alertas");
+        scene.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x2E7D32 }, (w, h)));
+        let style = crate::config::TwitchAlertStyle::default();
+        let mut source = Source::new("alertas", SourceKind::TwitchAlerts(style), (w, h));
+        (source.x, source.y, source.w, source.h) = (0.0, 0.0, w as f32, h as f32);
+        scene.sources.push(source);
+        let shown = |alert: crate::config::TwitchAlert| super::super::core::Shown {
+            message: std::sync::Arc::new(alert),
+            pose: super::super::core::ChatPose { drop: 0.0, opacity: 1.0 },
+            current: true,
+        };
+        let frames = Frames { alert: Some(shown(alert.clone())), ..Frames::default() };
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        if let Some(png) = std::env::var_os("JOELIVE_TEST_PNG") {
+            let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
+        }
+        let px = |out: &[u8], x: u32, y: u32| {
+            let at = ((y * w + x) * 4) as usize;
+            [out[at + 2], out[at + 1], out[at]]
+        };
+        let green = [0x2E, 0x7D, 0x32];
+        assert_eq!(px(&out, 5, 5), green, "la esquina queda libre");
+        assert_ne!(px(&out, w / 2, h / 2), green, "la tarjeta está en el centro");
+        // Si el estilo no muestra suscripciones, no sale (salvo que sea de prueba).
+        let SourceKind::TwitchAlerts(style) = &mut scene.sources[1].kind else { unreachable!() };
+        style.subscriptions = false;
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        assert_eq!(px(&out, w / 2, h / 2), green, "oculta por el filtro");
+        let test = Frames { alert: Some(shown(crate::config::TwitchAlert { test: true, ..alert })), ..Frames::default() };
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &test).unwrap();
+        assert_ne!(px(&out, w / 2, h / 2), green, "la de prueba se ve siempre");
     }
 }

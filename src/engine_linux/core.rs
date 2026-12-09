@@ -178,14 +178,35 @@ pub struct Frames {
     pub cameras: HashMap<String, Frame>,
     /// El mensaje del chat que se pinta en las fuentes «Chat individual».
     pub chat: Option<ShownChat>,
+    /// La alerta que se pinta en las fuentes «Alertas de Twitch».
+    pub alert: Option<Shown<crate::config::TwitchAlert>>,
 }
 
-/// Un mensaje del chat en pantalla y su momento de la animación.
-pub struct ShownChat {
-    pub message: Arc<crate::config::ChatHighlight>,
+/// Un mensaje del chat o una alerta en pantalla, y su momento de la animación.
+pub struct Shown<T> {
+    pub message: Arc<T>,
     pub pose: ChatPose,
     /// El actual (no uno que se está yendo): sobre él va la X de la interfaz.
     pub current: bool,
+}
+
+pub type ShownChat = Shown<crate::config::ChatHighlight>;
+
+/// Lo que se muestra de uno en uno con su animación: su `key` dice si es otro.
+trait Keyed: PartialEq {
+    fn key(&self) -> u64;
+}
+
+impl Keyed for crate::config::ChatHighlight {
+    fn key(&self) -> u64 {
+        self.key
+    }
+}
+
+impl Keyed for crate::config::TwitchAlert {
+    fn key(&self) -> u64 {
+        self.key
+    }
 }
 
 /// Lo que tarda en entrar un mensaje del chat y en irse (los de Midulive).
@@ -226,23 +247,31 @@ fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// El mensaje del chat destacado: el actual (desde cuándo entra) y el que se va.
-#[derive(Default)]
-struct ChatState {
-    current: Option<Arc<crate::config::ChatHighlight>>,
+/// El mensaje del chat destacado (o la alerta): el actual (desde cuándo
+/// entra) y el que se va.
+struct Spotlight<T> {
+    current: Option<Arc<T>>,
     since: Option<Instant>,
-    leaving: Option<(Arc<crate::config::ChatHighlight>, Instant, ChatPose)>,
+    leaving: Option<(Arc<T>, Instant, ChatPose)>,
 }
 
-impl ChatState {
+impl<T> Default for Spotlight<T> {
+    fn default() -> Self {
+        Self { current: None, since: None, leaving: None }
+    }
+}
+
+type ChatState = Spotlight<crate::config::ChatHighlight>;
+
+impl<T: Keyed> Spotlight<T> {
     fn entrance(&self, now: Instant) -> ChatPose {
         self.since.map_or(ChatPose::RESTED, |since| ChatPose::entering(now.saturating_duration_since(since)))
     }
 
     /// Cambia el mensaje. Si es otro, el anterior se va y el nuevo entra cuando
     /// deja el sitio; si es el mismo (p. ej. llega su avatar), no se anima.
-    fn set(&mut self, chat: Option<Arc<crate::config::ChatHighlight>>, now: Instant) {
-        let same_message = matches!((&self.current, &chat), (Some(old), Some(new)) if old.key == new.key);
+    fn set(&mut self, chat: Option<Arc<T>>, now: Instant) {
+        let same_message = matches!((&self.current, &chat), (Some(old), Some(new)) if old.key() == new.key());
         if self.current != chat && !same_message {
             let pose = self.entrance(now);
             if let Some(old) = self.current.take().filter(|_| pose.opacity > 0.0) {
@@ -255,17 +284,17 @@ impl ChatState {
     }
 
     /// El que toca pintar: el que se está yendo o, en cuanto deja el sitio, el actual.
-    fn shown(&self, now: Instant) -> Option<ShownChat> {
+    fn shown(&self, now: Instant) -> Option<Shown<T>> {
         if let Some((message, since, from)) = &self.leaving
             && let Some(pose) = from.leaving(now.saturating_duration_since(*since))
         {
-            return Some(ShownChat { message: message.clone(), pose, current: false });
+            return Some(Shown { message: message.clone(), pose, current: false });
         }
         let message = self.current.clone()?;
         if self.since.is_some_and(|since| now < since) {
             return None;
         }
-        Some(ShownChat { message, pose: self.entrance(now), current: true })
+        Some(Shown { message, pose: self.entrance(now), current: true })
     }
 }
 
@@ -282,6 +311,7 @@ struct Inner {
     mixer: Arc<Mixer>,
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
     chat: Mutex<ChatState>,
+    alert: Mutex<Spotlight<crate::config::TwitchAlert>>,
     /// Dónde ha quedado el mensaje actual en el lienzo (para la X de la interfaz).
     chat_rect: Mutex<Option<(f32, f32, f32, f32)>>,
     /// Tamaño nativo de cada fuente con imagen (ver `native_size`).
@@ -322,6 +352,7 @@ impl Engine {
             mixer: Mixer::start(),
             chat_messages: Mutex::default(),
             chat: Mutex::default(),
+            alert: Mutex::default(),
             chat_rect: Mutex::default(),
             native_sizes: Mutex::default(),
             gpu: Mutex::default(),
@@ -374,7 +405,10 @@ impl Engine {
         }
     }
 
-    pub fn set_twitch_alert(&self, _alert: Option<crate::config::TwitchAlert>) {}
+    /// Muestra (o quita) una alerta en las fuentes «Alertas de Twitch».
+    pub fn set_twitch_alert(&self, alert: Option<crate::config::TwitchAlert>) {
+        self.inner.alert.lock().set(alert.map(Arc::new), Instant::now());
+    }
 
     pub fn set_scene(&self, scene: &Scene) {
         {
@@ -808,6 +842,9 @@ impl Engine {
                         })
                         .collect(),
                     chat: inner.chat.lock().shown(Instant::now()),
+                    // Las de prueba del editor no salen en un directo ni en una
+                    // grabación (en Linux el preview es el mismo lienzo).
+                    alert: inner.alert.lock().shown(Instant::now()).filter(|a| !a.message.test || session.is_none()),
                 };
                 let screen = frames.screen.as_ref();
                 if !gpu_tried && std::env::var_os("JOELIVE_CPU_COMPOSITOR").is_some() {

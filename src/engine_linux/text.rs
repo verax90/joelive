@@ -299,6 +299,102 @@ fn initial(name: &str) -> Option<String> {
     Some(first.to_uppercase().collect())
 }
 
+type Emote = Option<std::sync::Arc<[u8]>>;
+
+/// Un mensaje partido en líneas de como mucho `inner` píxeles: en cada línea,
+/// sus trozos (x, palabra pintada o emoji) y su ancho.
+struct MessageLines {
+    lines: Vec<(Vec<(f32, Option<Bitmap>, Option<Emote>)>, f32)>,
+    emote: f32,
+}
+
+impl MessageLines {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)],
+        size: f32, family: Family<'_>, rgb: u32, inner: f32,
+    ) -> Self {
+        let (emote, space) = ((size * 1.35).round(), (size * 0.28).round());
+        let mut lines = Vec::new();
+        let mut line: Vec<(f32, Option<Bitmap>, Option<Emote>)> = Vec::new();
+        let mut x = 0.0f32;
+        for piece in pieces(text, emotes) {
+            let (bitmap, width, emote_bytes) = match piece {
+                Piece::Word(word) => {
+                    let (buffer, w, h) = layout_with(fonts, &word, size, family, Weight::MEDIUM);
+                    let Some(b) = draw_buffer(fonts, cache, buffer, w, h, rgb) else { continue };
+                    let w = b.width as f32;
+                    (Some(b), w, None)
+                }
+                Piece::Emote(bytes) => (None, emote, Some(bytes)),
+            };
+            if !line.is_empty() && x + space + width > inner {
+                lines.push((std::mem::take(&mut line), x));
+                x = 0.0;
+            }
+            let gap = if line.is_empty() { 0.0 } else { space };
+            line.push((x + gap, bitmap, emote_bytes));
+            x += gap + width;
+        }
+        if !line.is_empty() {
+            lines.push((line, x));
+        }
+        Self { lines, emote }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    fn line_height(&self, parts: &[(f32, Option<Bitmap>, Option<Emote>)]) -> f32 {
+        parts.iter().map(|(_, b, _)| b.as_ref().map_or(self.emote, |b| b.height as f32)).fold(0.0, f32::max)
+    }
+
+    fn width(&self) -> f32 {
+        self.lines.iter().map(|(_, w)| *w).fold(0.0, f32::max)
+    }
+
+    fn height(&self) -> f32 {
+        self.lines.iter().map(|(parts, _)| self.line_height(parts)).sum()
+    }
+
+    /// Pinta las líneas desde (left, top) hacia abajo.
+    fn draw(&self, card: &mut Bitmap, left: f32, mut top: f32) {
+        for (parts, _) in &self.lines {
+            let lh = self.line_height(parts);
+            for (x, bitmap, emote_bytes) in parts {
+                let at = (left + x) as i32;
+                if let Some(b) = bitmap {
+                    card.draw(b, at, (top + (lh - b.height as f32) / 2.0).round() as i32, |_, _| 1.0);
+                } else if let Some(Some(bytes)) = emote_bytes
+                    && let Some(img) = picture(bytes, self.emote as u32, self.emote as u32)
+                {
+                    card.draw(&img, at, (top + (lh - self.emote) / 2.0).round() as i32, |_, _| 1.0);
+                }
+            }
+            top += lh;
+        }
+    }
+}
+
+/// Círculo del autor en (x, y) de diámetro `d`: su foto o, sin ella, su color
+/// con la inicial (`letter`) encima.
+fn draw_avatar(card: &mut Bitmap, (x, y): (f32, f32), d: f32, rgb: u32, photo: Option<&[u8]>, letter: Option<&Bitmap>) {
+    card.fill_rounded((x, y, d, d), d / 2.0, rgb, 1.0);
+    let circle = |px: u32, py: u32| rounded_coverage(px, py, d, d, d / 2.0);
+    if let Some(face) = photo.and_then(|b| picture(b, d as u32, d as u32)) {
+        card.draw(&face, x as i32, y as i32, circle);
+    } else if let Some(letter) = letter {
+        let (lx, ly) = (x + ((d - letter.width as f32) / 2.0).round(), y + ((d - letter.height as f32) / 2.0).round());
+        card.draw(letter, lx as i32, ly as i32, |_, _| 1.0);
+    }
+}
+
+fn word_bitmap(fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, size: f32, family: Family<'_>, weight: Weight, rgb: u32) -> Option<Bitmap> {
+    let (buffer, w, h) = layout_with(fonts, text, size, family, weight);
+    draw_buffer(fonts, cache, buffer, w, h, rgb)
+}
+
 /// La tarjeta de un mensaje del chat, de como mucho `max_width` píxeles de
 /// ancho: avatar (o inicial) y nombre en su color arriba, el mensaje debajo
 /// con sus emojis, partido en líneas. Medidas como en Midulive.
@@ -307,90 +403,95 @@ pub fn chat_card(chat: &crate::config::ChatHighlight, size: f32, max_width: f32)
     let (pad_x, pad_y) = ((size * 0.7).round(), (size * 0.6).round());
     let avatar = (size * 1.2).round();
     let (beside, below) = ((size * 0.35).round(), (size * 0.35).round());
-    let (emote, space) = ((size * 1.35).round(), (size * 0.28).round());
     let inner = (max_width - pad_x * 2.0).max(size * 4.0);
     let (background, text_rgb) = chat.background.map_or((CHAT_BACKGROUND, 0xFFFFFF), |rgb| (rgb, chat.color));
 
     let mut guard = FONTS.lock();
     let (fonts, cache) = &mut *guard;
-    let mut word = |text: &str, size: f32, weight: Weight, rgb: u32| {
-        let (buffer, w, h) = layout_with(fonts, text, size, Family::SansSerif, weight);
-        draw_buffer(fonts, cache, buffer, w, h, rgb)
-    };
-    let name = word(chat.name.trim(), size * 0.8, Weight::BOLD, chat.color);
-    let letter = initial(&chat.name).and_then(|c| word(&c, size * 0.62, Weight::BOLD, background));
-
-    // Reparte el mensaje en líneas: cada una, sus trozos con su x.
-    let mut lines: Vec<(Vec<(f32, Option<Bitmap>, Option<Option<std::sync::Arc<[u8]>>>)>, f32)> = Vec::new();
-    let mut line: Vec<(f32, Option<Bitmap>, Option<Option<std::sync::Arc<[u8]>>>)> = Vec::new();
-    let mut x = 0.0f32;
-    for piece in pieces(&chat.text, &chat.emotes) {
-        let (bitmap, width, emote_bytes) = match piece {
-            Piece::Word(text) => {
-                let Some(b) = word(&text, size, Weight::MEDIUM, text_rgb) else { continue };
-                let w = b.width as f32;
-                (Some(b), w, None)
-            }
-            Piece::Emote(bytes) => (None, emote, Some(bytes)),
-        };
-        let gap = if line.is_empty() { 0.0 } else { space };
-        if !line.is_empty() && x + gap + width > inner {
-            lines.push((std::mem::take(&mut line), x));
-            x = 0.0;
-        }
-        let gap = if line.is_empty() { 0.0 } else { space };
-        line.push((x + gap, bitmap, emote_bytes));
-        x += gap + width;
-    }
-    if !line.is_empty() {
-        lines.push((line, x));
-    }
+    let sans = Family::SansSerif;
+    let name = word_bitmap(fonts, cache, chat.name.trim(), size * 0.8, sans, Weight::BOLD, chat.color);
+    let letter = initial(&chat.name).and_then(|c| word_bitmap(fonts, cache, &c, size * 0.62, sans, Weight::BOLD, background));
+    let message = MessageLines::new(fonts, cache, &chat.text, &chat.emotes, size, sans, text_rgb, inner);
     drop(guard);
-    if name.is_none() && lines.is_empty() {
+    if name.is_none() && message.is_empty() {
         return None;
     }
-    let line_h = |parts: &[(f32, Option<Bitmap>, Option<Option<std::sync::Arc<[u8]>>>)]| {
-        parts.iter().map(|(_, b, _)| b.as_ref().map_or(emote, |b| b.height as f32)).fold(0.0, f32::max)
-    };
     let (header_w, header_h) = name.as_ref().map_or((0.0, 0.0), |n| (avatar + beside + n.width as f32, avatar.max(n.height as f32)));
-    let lines_w = lines.iter().map(|(_, w)| *w).fold(0.0, f32::max).min(inner);
-    let lines_h: f32 = lines.iter().map(|(parts, _)| line_h(parts)).sum();
-    let spacing = if name.is_some() && !lines.is_empty() { below } else { 0.0 };
-    let (w, h) = ((header_w.max(lines_w) + pad_x * 2.0).ceil(), (header_h + spacing + lines_h + pad_y * 2.0).ceil());
-
+    let spacing = if name.is_some() && !message.is_empty() { below } else { 0.0 };
+    let (w, h) = (
+        (header_w.max(message.width().min(inner)) + pad_x * 2.0).ceil(),
+        (header_h + spacing + message.height() + pad_y * 2.0).ceil(),
+    );
     let mut card = Bitmap::new(w as u32, h as u32);
     // Un Super Chat lleva su color sin transparencia.
     let alpha = if chat.background.is_some() { 1.0 } else { 0.92 };
     card.fill_rounded((0.0, 0.0, w, h), size * CHAT_RADIUS, background, alpha);
     if let Some(name) = &name {
         let top = pad_y + ((header_h - avatar) / 2.0).round();
-        card.fill_rounded((pad_x, top, avatar, avatar), avatar / 2.0, chat.color, 1.0);
-        let d = avatar as u32;
-        let circle = |x: u32, y: u32| rounded_coverage(x, y, avatar, avatar, avatar / 2.0);
-        if let Some(face) = chat.avatar.as_deref().and_then(|b| picture(b, d, d)) {
-            card.draw(&face, pad_x as i32, top as i32, circle);
-        } else if let Some(letter) = &letter {
-            let (lx, ly) = (pad_x + ((avatar - letter.width as f32) / 2.0).round(), top + ((avatar - letter.height as f32) / 2.0).round());
-            card.draw(letter, lx as i32, ly as i32, |_, _| 1.0);
-        }
-        let nx = pad_x + avatar + beside;
+        draw_avatar(&mut card, (pad_x, top), avatar, chat.color, chat.avatar.as_deref(), letter.as_ref());
         let ny = pad_y + ((header_h - name.height as f32) / 2.0).round();
-        card.draw(name, nx as i32, ny as i32, |_, _| 1.0);
+        card.draw(name, (pad_x + avatar + beside) as i32, ny as i32, |_, _| 1.0);
     }
-    let mut top = pad_y + header_h + spacing;
-    for (parts, _) in &lines {
-        let lh = line_h(parts);
-        for (x, bitmap, emote_bytes) in parts {
-            let left = (pad_x + x) as i32;
-            if let Some(b) = bitmap {
-                card.draw(b, left, (top + (lh - b.height as f32) / 2.0).round() as i32, |_, _| 1.0);
-            } else if let Some(Some(bytes)) = emote_bytes
-                && let Some(img) = picture(bytes, emote as u32, emote as u32)
-            {
-                card.draw(&img, left, (top + (lh - emote) / 2.0).round() as i32, |_, _| 1.0);
-            }
-        }
-        top += lh;
+    message.draw(&mut card, pad_x, pad_y + header_h + spacing);
+    Some(card)
+}
+
+fn family_of(font: CountdownFont) -> Family<'static> {
+    match font {
+        CountdownFont::System | CountdownFont::Rounded => Family::SansSerif,
+        CountdownFont::Serif => Family::Serif,
+        CountdownFont::Mono => Family::Monospace,
     }
+}
+
+/// La tarjeta de una alerta de Twitch, de como mucho `max_width` píxeles: la
+/// foto del autor (o su inicial), su nombre y qué ha hecho («⭐ Suscripción de
+/// nivel 1 · 5 meses»), y debajo su mensaje. Medidas como en Midulive.
+pub fn alert_card(alert: &crate::config::TwitchAlert, style: &crate::config::TwitchAlertStyle, max_width: f32) -> Option<Bitmap> {
+    use crate::config::TwitchAlertEvent;
+    let size = style.size.clamp(8.0, 400.0);
+    let (pad_x, pad_y) = ((size * 0.7).round(), (size * 0.6).round());
+    let avatar = (size * 1.9).round();
+    let (beside, below) = ((size * 0.45).round(), (size * 0.4).round());
+    let inner = (max_width - pad_x * 2.0).max(size * 4.0);
+    let family = family_of(style.font);
+    let icon = match alert.event {
+        TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription => "⭐",
+        TwitchAlertEvent::Gift => "🎁",
+    };
+
+    let mut guard = FONTS.lock();
+    let (fonts, cache) = &mut *guard;
+    let name = word_bitmap(fonts, cache, alert.name.trim(), size, family, Weight::BOLD, style.rgb)?;
+    let title = word_bitmap(fonts, cache, &format!("{icon} {}", alert.title.trim()), size * 0.62, family, Weight::BOLD, style.rgb);
+    let letter = initial(&alert.name).and_then(|c| word_bitmap(fonts, cache, &c, size * 0.95, Family::SansSerif, Weight::BOLD, CHAT_BACKGROUND));
+    let message = if style.message {
+        MessageLines::new(fonts, cache, &alert.text, &alert.emotes, size * 0.72, family, style.rgb, inner)
+    } else {
+        MessageLines { lines: Vec::new(), emote: 0.0 }
+    };
+    drop(guard);
+
+    let (name_w, name_h) = (name.width as f32, name.height as f32);
+    let (title_w, title_h) = title.as_ref().map_or((0.0, 0.0), |t| (t.width as f32, t.height as f32));
+    let header_h = avatar.max(name_h + title_h);
+    let header_w = avatar + beside + name_w.max(title_w);
+    let spacing = if message.is_empty() { 0.0 } else { below };
+    let (w, h) = (
+        (header_w.max(message.width().min(inner)) + pad_x * 2.0).ceil(),
+        (header_h + spacing + message.height() + pad_y * 2.0).ceil(),
+    );
+    let mut card = Bitmap::new(w as u32, h as u32);
+    card.fill_rounded((0.0, 0.0, w, h), size * CHAT_RADIUS, style.bg_rgb, style.bg_opacity.clamp(0.0, 1.0));
+    let circle_top = pad_y + ((header_h - avatar) / 2.0).round();
+    draw_avatar(&mut card, (pad_x, circle_top), avatar, alert.color, alert.avatar.as_deref(), letter.as_ref());
+    // Nombre y título, juntos y centrados junto al círculo.
+    let left = pad_x + avatar + beside;
+    let top = pad_y + ((header_h - name_h - title_h) / 2.0).round();
+    card.draw(&name, left as i32, top as i32, |_, _| 1.0);
+    if let Some(title) = &title {
+        card.draw(title, left as i32, (top + name_h) as i32, |_, _| 1.0);
+    }
+    message.draw(&mut card, pad_x, pad_y + header_h + spacing);
     Some(card)
 }
