@@ -184,9 +184,21 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
 /// Recursos de gpui-kit más los iconos propios incrustados en el binario.
 struct AppAssets;
 
+/// Iconos de Lucide que usa la app y no vienen en el paquete por defecto de
+/// gpui-kit (sin ellos, el botón sale vacío). Se sirven en su ruta de siempre.
+macro_rules! lucide_icons {
+    ($($name:literal),* $(,)?) => {
+        &[$((concat!("icons/", $name, ".svg"),
+            include_bytes!(concat!("../../resources/icons/lucide/", $name, ".svg")) as &[u8])),*]
+    };
+}
+
+const LUCIDE_EXTRA: &[(&str, &[u8])] =
+    lucide_icons!["external-link", "globe", "id-card", "panel-right", "redo-2", "refresh-cw", "search", "trash", "undo-2"];
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).find(|(name, _)| *name == path) {
+        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).chain(LUCIDE_EXTRA).find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -351,6 +363,10 @@ pub const MOD_KEY: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" 
 pub const APP_ID: &str = "dev.joedoe.joelive";
 
 pub fn run() {
+    // Joelive: zoom de la interfaz en Wayland (vendor/gpui-pre-linux), antes de
+    // abrir la ventana. `JOELIVE_UI_SCALE`, si viene puesta, manda.
+    #[cfg(target_os = "linux")]
+    gpui_linux::set_ui_zoom(Config::load().ui.effective_scale());
     gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::LastWindowClosed).run(
         |cx: &mut App| {
             gpui_kit::init(cx);
@@ -454,5 +470,34 @@ mod tests {
         assert_eq!(parse_hex_color(" #0f0 "), Some(0x00FF00));
         assert_eq!(parse_hex_color("#12345"), None);
         assert_eq!(parse_hex_color("zzzzzz"), None);
+    }
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    /// Cada icono de Lucide que pide el código está empaquetado: si no, el botón sale vacío.
+    #[test]
+    fn every_lucide_icon_used_is_bundled() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        let mut missing = Vec::new();
+        let mut files = vec![dir];
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            let code = std::fs::read_to_string(&path).unwrap_or_default();
+            for (at, _) in code.match_indices("lucide(\"") {
+                let name: String = code[at + 8..].chars().take_while(|c| *c != '"').collect();
+                let asset = format!("icons/{name}.svg");
+                if !matches!(AppAssets.load(&asset), Ok(Some(_))) {
+                    missing.push(asset);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "iconos sin empaquetar: {missing:?}");
     }
 }
