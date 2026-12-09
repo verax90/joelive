@@ -59,6 +59,8 @@ exclude = ["vendor"]
 # registrar los elementos enfocables ya no reordena un árbol en cada frame.
 [patch.crates-io]
 gpui-pre = { path = "vendor/gpui-pre" }
+# Zoom de la interfaz en Wayland (ver vendor/gpui-pre-linux/JOELIVE.md).
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 
 [profile.dev]
 opt-level = 1
