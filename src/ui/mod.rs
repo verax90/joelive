@@ -330,6 +330,9 @@ pub fn set_menus(cx: &mut App) {
     ]);
 }
 
+/// Id de la app en Linux: el de su `.desktop` y su icono.
+pub const APP_ID: &str = "dev.joedoe.joelive";
+
 pub fn run() {
     gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::LastWindowClosed).run(
         |cx: &mut App| {
@@ -347,6 +350,9 @@ pub fn run() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
+                    // En Linux, el escritorio asocia la ventana a su lanzador
+                    // (dev.joedoe.joelive.desktop) por este id.
+                    app_id: Some(APP_ID.into()),
                     titlebar: Some(TitlebarOptions {
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.

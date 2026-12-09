@@ -21,6 +21,9 @@ pub fn client_id() -> Option<String> {
         .or_else(|_| std::env::var("MIDULIVE_TWITCH_CLIENT_ID"))
         .ok()
         .or_else(|| option_env!("MIDULIVE_TWITCH_CLIENT_ID").map(str::to_string))
+        // O en un archivo junto a la configuración (~/.config/Joelive/twitch-client-id),
+        // para abrir la app desde su icono sin variables de entorno.
+        .or_else(|| std::fs::read_to_string(crate::config::Config::path().with_file_name("twitch-client-id")).ok())
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
 }

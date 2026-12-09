@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Joelive
+GenericName=Streaming
+Comment=Emite y graba en directo (basada en Midulive de midudev)
+Exec=joelive
+Icon=dev.joedoe.joelive
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=stream;streaming;twitch;youtube;rtmp;obs;directo;
+StartupWMClass=dev.joedoe.joelive
