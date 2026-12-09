@@ -32,7 +32,7 @@ static PENDING: OnceLock<Receiver<String>> = OnceLock::new();
 impl log::Log for Logger {
     fn enabled(&self, meta: &log::Metadata) -> bool {
         // Lo informativo, sólo de la app y de su capa sobre macOS (`platform`).
-        meta.level() <= log::Level::Warn || ["midulive", "platform"].iter().any(|t| meta.target().starts_with(t))
+        meta.level() <= log::Level::Warn || ["joelive", "platform"].iter().any(|t| meta.target().starts_with(t))
     }
 
     fn log(&self, record: &log::Record) {
@@ -56,12 +56,16 @@ fn timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
 }
 
-/// Carpeta del registro (`MIDULIVE_LOG_DIR` la cambia).
+/// Carpeta del registro (`JOELIVE_LOG_DIR` o `MIDULIVE_LOG_DIR` la cambian).
+/// En Linux, `~/.local/state/Joelive`.
 fn log_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("MIDULIVE_LOG_DIR") {
+    if let Some(dir) = std::env::var_os("JOELIVE_LOG_DIR").or_else(|| std::env::var_os("MIDULIVE_LOG_DIR")) {
         return Some(PathBuf::from(dir));
     }
-    Some(dirs::home_dir()?.join("Library/Logs/Midulive"))
+    #[cfg(target_os = "linux")]
+    return Some(dirs::state_dir().or_else(|| Some(dirs::home_dir()?.join(".local/state")))?.join("Joelive"));
+    #[cfg(not(target_os = "linux"))]
+    Some(dirs::home_dir()?.join("Library/Logs/Joelive"))
 }
 
 /// Ruta del registro, si se pudo abrir.
@@ -71,9 +75,9 @@ pub fn path() -> Option<&'static Path> {
 
 fn open(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join("midulive.log");
+    let path = dir.join("joelive.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
-        let _ = std::fs::rename(&path, dir.join("midulive.old.log"));
+        let _ = std::fs::rename(&path, dir.join("joelive.old.log"));
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     Ok((path, file))

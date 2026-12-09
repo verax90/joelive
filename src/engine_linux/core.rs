@@ -821,7 +821,7 @@ impl Engine {
     /// ajustes. Si ya se emite, comparte el codificador de la emisión.
     pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
         if !self.inner.running.load(Ordering::Relaxed) {
-            bail!(tr("Midulive se está cerrando", "Midulive is closing"));
+            bail!(tr("Joelive se está cerrando", "Joelive is closing"));
         }
         if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
             return Ok(path);

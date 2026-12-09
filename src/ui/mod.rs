@@ -288,31 +288,31 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-+", ChatZoomIn, None),
         KeyBinding::new("cmd-=", ChatZoomIn, None),
         KeyBinding::new("cmd--", ChatZoomOut, None),
-        KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("left", NudgeLeft, Some("Midulive")),
-        KeyBinding::new("right", NudgeRight, Some("Midulive")),
-        KeyBinding::new("up", NudgeUp, Some("Midulive")),
-        KeyBinding::new("down", NudgeDown, Some("Midulive")),
+        KeyBinding::new("backspace", DeleteSelected, Some("Joelive")),
+        KeyBinding::new("delete", DeleteSelected, Some("Joelive")),
+        KeyBinding::new("left", NudgeLeft, Some("Joelive")),
+        KeyBinding::new("right", NudgeRight, Some("Joelive")),
+        KeyBinding::new("up", NudgeUp, Some("Joelive")),
+        KeyBinding::new("down", NudgeDown, Some("Joelive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Midulive")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-y", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
+        KeyBinding::new("cmd-z", Undo, Some("Joelive")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("Joelive")),
+        KeyBinding::new("cmd-y", Redo, Some("Joelive")),
+        KeyBinding::new("cmd-c", CopyItem, Some("Joelive")),
+        KeyBinding::new("cmd-v", PasteItem, Some("Joelive")),
     ]);
 }
 
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+        Menu::new("Joelive").items([
+            MenuItem::action(tr("Acerca de Joelive", "About Joelive"), ShowAbout),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+            MenuItem::action(tr("Salir de Joelive", "Quit Joelive"), Quit),
         ]),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),

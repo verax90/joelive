@@ -3770,6 +3770,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "joelive"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrayvec",
+ "ashpd",
+ "async-channel",
+ "bytes",
+ "chrono",
+ "cosmic-text",
+ "crossbeam-channel",
+ "dirs 7.0.0",
+ "dispatch2",
+ "futures-lite",
+ "getrandom 0.3.4",
+ "gpui-kit",
+ "gpui-pre",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-video",
+ "image",
+ "joelive-platform-linux",
+ "log",
+ "midulive-platform",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "parking_lot 0.13.0",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "webpki-roots",
+ "wgpu",
+]
+
+[[package]]
 name = "joelive-platform-linux"
 version = "0.1.0"
 dependencies = [
@@ -4167,51 +4212,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "midulive"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrayvec",
- "ashpd",
- "async-channel",
- "bytes",
- "chrono",
- "cosmic-text",
- "crossbeam-channel",
- "dirs 7.0.0",
- "dispatch2",
- "futures-lite",
- "getrandom 0.3.4",
- "gpui-kit",
- "gpui-pre",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-video",
- "image",
- "joelive-platform-linux",
- "log",
- "midulive-platform",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-image 0.3.2",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "parking_lot 0.13.0",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "webpki-roots",
- "wgpu",
 ]
 
 [[package]]

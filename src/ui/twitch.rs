@@ -205,7 +205,7 @@ impl Twitch {
         self.on_chat_event(ChatEvent::Notice("viewer se ha suscrito con Prime".into()), cx);
         self.on_chat_event(ChatEvent::Clear(Some("troll".into())), cx);
         self.channel = Some(api::ChannelInfo {
-            title: "Programando Midulive".into(),
+            title: "Programando Joelive".into(),
             game_id: "1469308723".into(),
             game_name: "Software and Game Development".into(),
             broadcaster_language: "es".into(),
@@ -1147,8 +1147,8 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 .rounded(theme.radius)
                 .bg(palette::accent().opacity(0.1))
                 .child(div().text_sm().child(tr(
-                    "Autoriza Midulive en la pestaña que se ha abierto en tu navegador.",
-                    "Authorize Midulive in the tab that opened in your browser.",
+                    "Autoriza Joelive en la pestaña que se ha abierto en tu navegador.",
+                    "Authorize Joelive in the tab that opened in your browser.",
                 )))
                 .child(
                     h_flex()

@@ -156,8 +156,8 @@ pub fn diagnose(
             )
             .into(),
             fix: tr(
-                "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
-                "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+                "Reinicia Joelive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
+                "Restart Joelive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
             )
             .into(),
             action: None,

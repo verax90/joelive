@@ -1347,7 +1347,7 @@ mod tests {
 
         // El formulario se rellena con la información del canal de Twitch.
         panel.read_with(cx, |p, cx| {
-            assert_eq!(p.title.read(cx).value().as_ref(), "Programando Midulive");
+            assert_eq!(p.title.read(cx).value().as_ref(), "Programando Joelive");
             assert_eq!(p.tags.read(cx).value().as_ref(), "Español, programacion");
             assert_eq!(p.category_pick.as_ref().map(|c| c.id.as_str()), Some("1469308723"));
         });

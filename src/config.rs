@@ -1787,12 +1787,13 @@ impl Config {
         if let Some(dir) = TEST_DIR.read().unwrap_or_else(|e| e.into_inner()).clone() {
             return dir.join("config.json");
         }
-        // MIDULIVE_CONFIG_DIR permite perfiles alternativos (y pruebas sin tocar el real).
-        if let Some(dir) = std::env::var_os("MIDULIVE_CONFIG_DIR") {
+        // JOELIVE_CONFIG_DIR (o MIDULIVE_CONFIG_DIR) permite perfiles alternativos
+        // (y pruebas sin tocar el real).
+        if let Some(dir) = std::env::var_os("JOELIVE_CONFIG_DIR").or_else(|| std::env::var_os("MIDULIVE_CONFIG_DIR")) {
             return PathBuf::from(dir).join("config.json");
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("Midulive").join("config.json")
+        base.join("Joelive").join("config.json")
     }
 
     pub fn load() -> Self {
