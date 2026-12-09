@@ -23,7 +23,7 @@ use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWor
 use super::recorder::Recorder;
 use super::sys::PixelBuffer;
 use super::video_encoder::{KeyframeRequester, VideoEncoder, VideoEncoderConfig};
-use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKind, TransitionSettings, VideoSettings};
+use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKind, TransitionKind, TransitionSettings, VideoSettings};
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
@@ -131,6 +131,14 @@ impl Hub {
     }
 }
 
+/// Cambio de escena en curso: la saliente se funde con la entrante.
+struct Transition {
+    from: Arc<Scene>,
+    start: Instant,
+    duration: Duration,
+    kind: TransitionKind,
+}
+
 /// El codificador en marcha (mientras se emite o se graba) y su reparto.
 struct Session {
     started: Instant,
@@ -167,6 +175,8 @@ struct Inner {
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
     gpu: Mutex<GpuSampler>,
     scene: Mutex<Arc<Scene>>,
+    transition: Mutex<TransitionSettings>,
+    active_transition: Mutex<Option<Transition>>,
     video: Mutex<VideoSettings>,
     preview: Mutex<Option<PixelBuffer>>,
     preview_tx: async_channel::Sender<()>,
@@ -199,6 +209,8 @@ impl Engine {
             chat_messages: Mutex::default(),
             gpu: Mutex::default(),
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
+            transition: Mutex::new(config.transition),
+            active_transition: Mutex::default(),
             video: Mutex::new(config.video.clone()),
             preview: Mutex::default(),
             preview_tx: tx,
@@ -241,7 +253,21 @@ impl Engine {
     pub fn set_twitch_alert(&self, _alert: Option<crate::config::TwitchAlert>) {}
 
     pub fn set_scene(&self, scene: &Scene) {
-        *self.inner.scene.lock() = Arc::new(scene.clone());
+        {
+            let next = Arc::new(scene.clone());
+            let mut current = self.inner.scene.lock();
+            if current.id != next.id {
+                let settings = *self.inner.transition.lock();
+                let duration = settings.duration();
+                *self.inner.active_transition.lock() = (!duration.is_zero()).then(|| Transition {
+                    from: current.clone(),
+                    start: Instant::now(),
+                    duration,
+                    kind: settings.kind,
+                });
+            }
+            *current = next;
+        }
         self.inner.screen.lock().failed = false;
         self.sync_screen();
     }
@@ -304,10 +330,13 @@ impl Engine {
         }
     }
 
-    pub fn set_transition(&self, _transition: TransitionSettings) {}
+    pub fn set_transition(&self, transition: TransitionSettings) {
+        *self.inner.transition.lock() = transition;
+    }
 
+    /// ¿Hay una transición en curso? (Para pruebas e interfaz.)
     pub fn in_transition(&self) -> bool {
-        false
+        self.inner.active_transition.lock().is_some()
     }
 
     pub fn set_video(&self, video: &VideoSettings) {
@@ -588,7 +617,10 @@ impl Engine {
                         }
                     }
                 }
-                let composed = gpu.as_mut().map(|g| g.compose(&scene, Canvas::Main, video.width, video.height, screen.as_ref()));
+                let transition = inner.transition_progress();
+                let from = transition.as_ref().map(|(from, t, kind)| (&**from, *t, *kind));
+                let composed =
+                    gpu.as_mut().map(|g| g.compose(&scene, from, Canvas::Main, video.width, video.height, screen.as_ref()));
                 let frame = match composed {
                     Some(Ok(frame)) => {
                         gpu_errors = 0;
@@ -790,6 +822,19 @@ impl Engine {
 }
 
 impl Inner {
+    /// Escena saliente, progreso (0..1) y tipo de la transición en curso; la
+    /// quita al terminar.
+    fn transition_progress(&self) -> Option<(Arc<Scene>, f32, TransitionKind)> {
+        let mut active = self.active_transition.lock();
+        let transition = active.as_ref()?;
+        let t = transition.start.elapsed().as_secs_f32() / transition.duration.as_secs_f32().max(0.001);
+        if t >= 1.0 {
+            *active = None;
+            return None;
+        }
+        Some((transition.from.clone(), t, transition.kind))
+    }
+
     fn preview_visible(&self) -> bool {
         let seen = self.preview_seen_ns.load(Ordering::Relaxed);
         seen != 0 && super::sys::now_ns().saturating_sub(seen) < PREVIEW_IDLE.as_nanos() as u64

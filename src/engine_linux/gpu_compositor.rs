@@ -13,7 +13,7 @@
 //! la textura sin copiarla (DMA-BUF).
 
 use super::capture::Frame;
-use crate::config::{Canvas, Scene, SourceKind, contain};
+use crate::config::{Canvas, Scene, SourceKind, TransitionKind, contain};
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 
@@ -72,10 +72,23 @@ enum TexKey {
     Screen,
     Image(String),
     Text(String, u32, u32),
+    /// La escena entrante de un fundido cruzado, pintada aparte.
+    Incoming,
+}
+
+/// La transición en curso: escena saliente, progreso (0..1) y tipo.
+pub type Transition<'a> = Option<(&'a Scene, f32, TransitionKind)>;
+
+/// Curva suave de los fundidos (la de Midulive).
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 struct Target {
     view: wgpu::TextureView,
+    /// Lienzo aparte para la escena entrante de un fundido cruzado.
+    incoming: wgpu::TextureView,
     texture: wgpu::Texture,
     readback: wgpu::Buffer,
     width: u32,
@@ -309,6 +322,19 @@ impl GpuCompositor {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let incoming = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("joelive-incoming"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let incoming_view = incoming.create_view(&wgpu::TextureViewDescriptor::default());
+        let incoming_tex = self.wrap(incoming, width, height);
+        self.textures.insert(TexKey::Incoming, Some(incoming_tex));
         let padded_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("joelive-readback"),
@@ -316,7 +342,7 @@ impl GpuCompositor {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        self.target = Some(Target { view, texture, readback, width, height, padded_row });
+        self.target = Some(Target { view, incoming: incoming_view, texture, readback, width, height, padded_row });
     }
 
     /// Búfer de uniformes con sitio para `count` rectángulos.
@@ -392,17 +418,10 @@ impl GpuCompositor {
         self.textures.insert(key, tex);
     }
 
-    /// Compone la escena en un lienzo `width`×`height` y lo devuelve en BGRA.
-    pub fn compose(&mut self, scene: &Scene, canvas: Canvas, width: u32, height: u32, screen: Option<&Frame>) -> Result<Vec<u8>> {
-        let t0 = std::time::Instant::now();
-        self.ensure_target(width, height);
-        if let Some(frame) = screen {
-            self.update_screen(frame);
-        }
-        // 1) Texturas que hacen falta; 2) un rectángulo por fuente visible.
+    /// Un rectángulo por fuente visible de `scene` (prepara sus texturas).
+    fn scene_quads(&mut self, scene: &Scene, canvas: Canvas, width: u32, height: u32, has_screen: bool) -> Vec<(Quad, TexKey)> {
         let mut quads: Vec<(Quad, TexKey)> = Vec::new();
         let (cw, ch) = (width as f32, height as f32);
-        let ndc = |(x, y, w, h): (f32, f32, f32, f32)| [x / cw * 2.0 - 1.0, 1.0 - y / ch * 2.0, (x + w) / cw * 2.0 - 1.0, 1.0 - (y + h) / ch * 2.0];
         for source in &scene.sources {
             let layout = source.layout(canvas);
             if !layout.visible {
@@ -414,10 +433,10 @@ impl GpuCompositor {
                 SourceKind::Color { rgb } => {
                     let c = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0 * opacity;
                     let color = [c(16), c(8), c(0), opacity];
-                    quads.push((Quad { dst: ndc(rect), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
+                    quads.push((Quad { dst: ndc(rect, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
                     continue;
                 }
-                SourceKind::Display { .. } | SourceKind::Window { .. } if screen.is_some() => TexKey::Screen,
+                SourceKind::Display { .. } | SourceKind::Window { .. } if has_screen => TexKey::Screen,
                 SourceKind::Image { path } => {
                     self.ensure_image(path);
                     TexKey::Image(path.clone())
@@ -432,9 +451,44 @@ impl GpuCompositor {
             let native = (tex.width as f32, tex.height as f32);
             let (fit, _) = contain(rect, layout.crop.visible(native));
             let uv = layout.crop.uv(native);
-            quads.push((Quad { dst: ndc(fit), uv, color: [opacity; 4] }, key));
+            quads.push((Quad { dst: ndc(fit, cw, ch), uv, color: [opacity; 4] }, key));
         }
+        quads
+    }
 
+    /// Compone la escena en un lienzo `width`×`height` y lo devuelve en BGRA.
+    /// Durante una transición mezcla la escena saliente: fundido cruzado (la
+    /// entrante se pinta aparte y se funde encima) o a negro y desde negro.
+    pub fn compose(
+        &mut self, scene: &Scene, transition: Transition<'_>, canvas: Canvas, width: u32, height: u32, screen: Option<&Frame>,
+    ) -> Result<Vec<u8>> {
+        let t0 = std::time::Instant::now();
+        self.ensure_target(width, height);
+        if let Some(frame) = screen {
+            self.update_screen(frame);
+        }
+        let full = [-1.0, 1.0, 1.0, -1.0];
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        // Pase al lienzo aparte (sólo en el fundido cruzado) y pase al lienzo.
+        let (incoming, quads): (Vec<(Quad, TexKey)>, Vec<(Quad, TexKey)>) = match transition {
+            None => (Vec::new(), self.scene_quads(scene, canvas, width, height, screen.is_some())),
+            Some((from, t, TransitionKind::FadeToBlack)) => {
+                let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
+                let mut quads = self.scene_quads(shown, canvas, width, height, screen.is_some());
+                let black = 1.0 - opacity;
+                quads.push((Quad { dst: full, uv: whole, color: [0.0, 0.0, 0.0, black] }, TexKey::White));
+                (Vec::new(), quads)
+            }
+            Some((from, t, _)) => {
+                let incoming = self.scene_quads(scene, canvas, width, height, screen.is_some());
+                let mut quads = self.scene_quads(from, canvas, width, height, screen.is_some());
+                quads.push((Quad { dst: full, uv: whole, color: [ease(t); 4] }, TexKey::Incoming));
+                (incoming, quads)
+            }
+        };
+        let crossfade = !incoming.is_empty() || matches!(transition, Some((_, _, TransitionKind::Fade | TransitionKind::Cut)));
+        let split = incoming.len();
+        let quads: Vec<(Quad, TexKey)> = incoming.into_iter().chain(quads).collect();
         self.ensure_uniforms(quads.len() as u64);
         let (uniform_buffer, uniform_bind, _) = self.uniforms.as_ref().expect("uniformes creados");
         let mut bytes = vec![0u8; (self.uniform_stride * quads.len() as u64) as usize];
@@ -448,11 +502,16 @@ impl GpuCompositor {
         }
         let target = self.target.as_ref().expect("lienzo creado");
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("joelive-frame") });
-        {
+        let passes: &[(&wgpu::TextureView, std::ops::Range<usize>)] = if crossfade {
+            &[(&target.incoming, 0..split), (&target.view, split..quads.len())]
+        } else {
+            &[(&target.view, 0..quads.len())]
+        };
+        for (view, range) in passes {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("joelive-canvas"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -463,8 +522,8 @@ impl GpuCompositor {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            for (i, (_, key)) in quads.iter().enumerate() {
-                let Some(Some(tex)) = self.textures.get(key) else { continue };
+            for i in range.clone() {
+                let Some(Some(tex)) = self.textures.get(&quads[i].1) else { continue };
                 pass.set_bind_group(0, uniform_bind, &[(i as u64 * self.uniform_stride) as u32]);
                 pass.set_bind_group(1, &tex.bind, &[]);
                 pass.draw(0..6, 0..1);
@@ -519,6 +578,11 @@ impl GpuCompositor {
         }
         Ok(out)
     }
+}
+
+/// Rectángulo del lienzo (píxeles) en coordenadas de recorte de la GPU.
+fn ndc((x, y, w, h): (f32, f32, f32, f32), cw: f32, ch: f32) -> [f32; 4] {
+    [x / cw * 2.0 - 1.0, 1.0 - y / ch * 2.0, (x + w) / cw * 2.0 - 1.0, 1.0 - (y + h) / ch * 2.0]
 }
 
 fn premultiply(rgba: &mut [u8]) {
@@ -615,7 +679,7 @@ mod tests {
         (text.x, text.y) = (20.0, 200.0);
         scene.sources.push(text);
 
-        let out = gpu.compose(&scene, Canvas::Main, w, h, None).unwrap();
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, None).unwrap();
         let px = |x: u32, y: u32| {
             let at = ((y * w + x) * 4) as usize;
             [out[at], out[at + 1], out[at + 2]] // B, G, R
@@ -638,5 +702,34 @@ mod tests {
         assert!(white(20, 200, 300, 290) > 500, "texto blanco en su sitio");
         assert_eq!(white(320, 200, 640, 360), 0, "nada de texto fuera de su caja");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fundido cruzado y fundido a negro: color a mitad de transición, con
+    /// una fuente de la escena entrante solapada que no debe transparentarse.
+    #[test]
+    fn transitions_mix_both_scenes() {
+        let Ok(mut gpu) = GpuCompositor::new() else {
+            eprintln!("sin GPU con Vulkan: prueba omitida");
+            return;
+        };
+        let (w, h) = (64u32, 36u32);
+        let mut from = Scene::new("azul");
+        from.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x0000FF }, (w, h)));
+        let mut to = Scene::new("roja");
+        to.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0xFF0000 }, (w, h)));
+        to.sources.push(Source::new("encima", SourceKind::Color { rgb: 0xFF0000 }, (w, h)));
+        let px = |out: &[u8]| [out[2], out[1], out[0]]; // R, G, B del primer píxel
+        let at = |gpu: &mut GpuCompositor, t: f32, kind| px(&gpu.compose(&to, Some((&from, t, kind)), Canvas::Main, w, h, None).unwrap());
+
+        let mid = at(&mut gpu, 0.5, TransitionKind::Fade);
+        assert!(mid[0].abs_diff(128) <= 3 && mid[2].abs_diff(127) <= 3 && mid[1] == 0, "mitad del fundido: {mid:?}");
+        let start = at(&mut gpu, 0.0, TransitionKind::Fade);
+        assert_eq!(start, [0, 0, 255], "al empezar, la saliente");
+        let quarter = at(&mut gpu, 0.25, TransitionKind::FadeToBlack);
+        assert!(quarter[0] == 0 && quarter[2].abs_diff(128) <= 3, "a negro, a medias: {quarter:?}");
+        assert_eq!(at(&mut gpu, 0.5, TransitionKind::FadeToBlack), [0, 0, 0], "en negro a mitad");
+        let late = at(&mut gpu, 0.75, TransitionKind::FadeToBlack);
+        assert!(late[2] == 0 && late[0].abs_diff(128) <= 3, "desde negro, a medias: {late:?}");
+        assert_eq!(px(&gpu.compose(&to, None, Canvas::Main, w, h, None).unwrap()), [255, 0, 0], "sin transición, la entrante");
     }
 }
