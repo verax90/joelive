@@ -284,7 +284,10 @@ impl WaylandSurfaceState {
         };
 
         if let Some(size) = params.window_min_size {
-            toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            toplevel.set_min_size(
+                super::zoom::to_surface(f32::from(size.width)),
+                super::zoom::to_surface(f32::from(size.height)),
+            );
         }
 
         // Attempt to set up window decorations based on the requested configuration
@@ -621,7 +624,8 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds: options.bounds,
-            scale: 1.0,
+            // Joelive: con zoom, ya desde el primer frame.
+            scale: super::zoom::zoom(),
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1161,7 +1165,7 @@ impl WaylandWindowStatePtr {
                 state.inset(),
                 state.tiling,
             )
-            .map(|v| f32::from(v) as i32)
+            .map(|v| super::zoom::to_surface(f32::from(v)))
             .map_size(|v| if v <= 0 { 1 } else { v });
 
             state.surface_state.set_geometry(
@@ -1217,7 +1221,7 @@ impl WaylandWindowStatePtr {
 
     pub fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            self.rescale(scale as f32 / 120.0);
+            self.rescale(scale as f32 / 120.0 * super::zoom::zoom());
             self.request_redraw();
         }
     }
@@ -1232,7 +1236,10 @@ impl WaylandWindowStatePtr {
                 let size = if width == 0 || height == 0 {
                     None
                 } else {
-                    Some(size(px(width as f32), px(height as f32)))
+                    Some(size(
+                        px(super::zoom::to_logical(width as f32)),
+                        px(super::zoom::to_logical(height as f32)),
+                    ))
                 };
 
                 let states = extract_states::<xdg_toplevel::State>(&states);
@@ -1383,7 +1390,10 @@ impl WaylandWindowStatePtr {
                 let size = if width <= 0 || height <= 0 {
                     None
                 } else {
-                    Some(size(px(width as f32), px(height as f32)))
+                    Some(size(
+                        px(super::zoom::to_logical(width as f32)),
+                        px(super::zoom::to_logical(height as f32)),
+                    ))
                 };
 
                 self.state.borrow_mut().in_progress_configure = Some(InProgressConfigure {
@@ -1543,7 +1553,10 @@ impl WaylandWindowStatePtr {
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            viewport.set_destination(
+                super::zoom::to_surface(f32::from(size.width)),
+                super::zoom::to_surface(f32::from(size.height)),
+            );
         }
         update_window(state);
     }
@@ -2089,8 +2102,8 @@ impl PlatformWindow for WaylandWindow {
             toplevel.show_window_menu(
                 &state.globals.seat,
                 serial.as_raw(),
-                f32::from(position.x) as i32,
-                f32::from(position.y) as i32,
+                super::zoom::to_surface(f32::from(position.x)),
+                super::zoom::to_surface(f32::from(position.y)),
             );
         }
     }
@@ -2157,7 +2170,7 @@ impl PlatformWindow for WaylandWindow {
                     .compositor
                     .create_region(&state.globals.qh, ());
                 for rect in rects {
-                    let rect = rect.map(|pixels| f32::from(pixels) as i32);
+                    let rect = rect.map(|pixels| super::zoom::to_surface(f32::from(pixels)));
                     wl_region.add(
                         rect.origin.x,
                         rect.origin.y,
@@ -2448,7 +2461,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
         state.inset(),
         state.tiling,
     )
-    .map(|value| value.to_i32())
+    .map(|value| super::zoom::to_surface(f32::from(value)))
     .map_size(|value| value.max(0));
 
     let region = state

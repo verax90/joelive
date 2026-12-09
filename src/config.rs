@@ -1786,6 +1786,20 @@ pub struct UiSettings {
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
+    /// Tamaño de la interfaz en Linux (1 = el del sistema). 0: automático.
+    /// Se aplica al abrir la app.
+    pub ui_scale: f32,
+}
+
+impl UiSettings {
+    /// En Linux la interfaz se ve más pequeña que en el Mac para el que se
+    /// diseñó (allí cada punto ocupa más): por defecto, un 25 % más grande.
+    pub const AUTO_SCALE: f32 = 1.25;
+    pub const SCALES: [f32; 6] = [0.0, 1.0, 1.15, 1.25, 1.5, 1.75];
+
+    pub fn effective_scale(&self) -> f32 {
+        if self.ui_scale.is_finite() && self.ui_scale >= 0.5 { self.ui_scale.min(3.0) } else { Self::AUTO_SCALE }
+    }
 }
 
 impl Default for Config {

@@ -132,10 +132,10 @@ struct ImeCursorRectangle {
 impl From<Bounds<Pixels>> for ImeCursorRectangle {
     fn from(bounds: Bounds<Pixels>) -> Self {
         Self {
-            x: bounds.origin.x.as_f32() as i32,
-            y: bounds.origin.y.as_f32() as i32,
-            width: bounds.size.width.as_f32() as i32,
-            height: bounds.size.height.as_f32() as i32,
+            x: super::zoom::to_surface(bounds.origin.x.as_f32()),
+            y: super::zoom::to_surface(bounds.origin.y.as_f32()),
+            width: super::zoom::to_surface(bounds.size.width.as_f32()),
+            height: super::zoom::to_surface(bounds.size.height.as_f32()),
         }
     }
 }
@@ -1050,6 +1050,10 @@ impl WaylandConnection {
             frame_ping,
         )
         .context("failed to bind required Wayland globals")?;
+        // Joelive: el zoom necesita escala fraccionaria y viewport.
+        if globals.fractional_scale_manager.is_none() || globals.viewporter.is_none() {
+            super::zoom::disable();
+        }
 
         let data_device = globals
             .data_device_manager
@@ -2411,7 +2415,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
-                let position = point(px(surface_x as f32), px(surface_y as f32));
+                let position = point(
+                    px(super::zoom::to_logical(surface_x as f32)),
+                    px(super::zoom::to_logical(surface_y as f32)),
+                );
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
@@ -2473,7 +2480,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if state.mouse_focused_window.is_none() {
                     return;
                 }
-                state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
+                state.mouse_location = Some(point(
+                    px(super::zoom::to_logical(surface_x as f32)),
+                    px(super::zoom::to_logical(surface_y as f32)),
+                ));
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = state.mouse_focused_window.clone() {
@@ -2645,10 +2655,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 let modifier = 3.0;
                 match axis {
                     wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
+                        scroll_delta.y += px(super::zoom::to_logical(value as f32) * modifier * axis_modifier);
                     }
                     wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
+                        scroll_delta.x += px(super::zoom::to_logical(value as f32) * modifier * axis_modifier);
                     }
                     _ => unreachable!(),
                 }

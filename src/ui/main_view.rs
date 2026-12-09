@@ -137,6 +137,8 @@ struct Drag {
 pub struct MainView {
     pub config: Config,
     pub engine: Engine,
+    /// Tamaño de la interfaz con el que se abrió la app (cambiarlo se aplica al reabrir).
+    pub ui_scale_at_start: f32,
     pub selected: Option<u64>,
     pub stats: Stats,
     /// Micrófonos conectados y el predeterminado del sistema (se refrescan cada segundo).
@@ -272,6 +274,7 @@ impl MainView {
         let live_signal = cx.new(|_| Ticker);
         let audio_signal = cx.new(|_| Ticker);
         let mut this = Self {
+            ui_scale_at_start: config.ui.effective_scale(),
             config,
             engine,
             selected: None,
@@ -930,6 +933,11 @@ impl MainView {
     }
 
     /// Cambia el idioma de la interfaz: menús y ventanas salen ya en el nuevo.
+    pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.config.ui.ui_scale = scale;
+        self.settings_changed(cx);
+    }
+
     pub fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
         self.config.ui.language = language;
         crate::i18n::apply(language);

@@ -5,6 +5,9 @@ mod display;
 mod popup;
 mod serial;
 mod window;
+// Joelive: zoom de la interfaz.
+mod zoom;
+pub use zoom::set as set_ui_zoom;
 
 /// Contains Types for configuring layer_shell surfaces.
 pub mod layer_shell;

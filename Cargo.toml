@@ -41,6 +41,8 @@ platform = { package = "midulive-platform", path = "crates/platform" }
 
 # Joelive: la misma API de sistema, implementada para Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Backend de GPUI en Linux (parcheado en vendor/): zoom de la interfaz.
+gpui-pre-linux = "=0.3.12"
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "screencast"] }
 cosmic-text = "0.19.0"
 futures-lite = "2.7.0"

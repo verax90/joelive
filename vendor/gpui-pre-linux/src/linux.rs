@@ -10,6 +10,8 @@ mod system_notifications;
 mod text_system;
 #[cfg(feature = "wayland")]
 mod wayland;
+#[cfg(feature = "wayland")]
+pub use wayland::set_ui_zoom;
 #[cfg(feature = "x11")]
 mod x11;
 

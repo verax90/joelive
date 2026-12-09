@@ -1196,6 +1196,17 @@ impl SettingsView {
         let missing_permission = (learning || !bindings.is_empty()) && !::platform::input::has_permission();
         let language = m.config.ui.language;
         let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
+        let scale_label = |s: f32| {
+            if s == 0.0 {
+                trf!("Automático ({:.0} %)", "Automatic ({:.0}%)", crate::config::UiSettings::AUTO_SCALE * 100.0)
+            } else {
+                trf!("{:.0} %", "{:.0}%", s * 100.0)
+            }
+        };
+        let scales = crate::config::UiSettings::SCALES.iter().map(|s| (scale_label(*s), *s)).collect();
+        let scale = m.config.ui.ui_scale;
+        // Se aplica al abrir: avisa si lo elegido no es lo que hay.
+        let scale_pending = cfg!(target_os = "linux") && m.config.ui.effective_scale() != m.ui_scale_at_start;
         v_flex()
             .child(
                 h_flex()
@@ -1207,6 +1218,28 @@ impl SettingsView {
                     .child(div().w(px(210.)).flex_none().text_sm().child(tr("Idioma", "Language")))
                     .child(choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx))),
             )
+            .when(cfg!(target_os = "linux"), |el| {
+                el.child(
+                    h_flex()
+                        .gap_4()
+                        .pb_3()
+                        .mb_3()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(div().w(px(210.)).flex_none().text_sm().child(tr("Tamaño de la interfaz", "Interface size")))
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(choice("ui-scale", main, scales, scale, false, |m, s, cx| m.set_ui_scale(s, cx)))
+                                .when(scale_pending, |el| {
+                                    el.child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                                        "Se aplica al volver a abrir Joelive.",
+                                        "Applies the next time you open Joelive.",
+                                    )))
+                                }),
+                        ),
+                )
+            })
             .child(div().pb_1().text_sm().font_semibold().child(tr("Botones del ratón", "Mouse buttons")))
             .child(
                 div().pb_2().text_xs().text_color(theme.muted_foreground).child(tr(
