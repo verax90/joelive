@@ -4,11 +4,13 @@
 //! principal (compositor provisional en CPU) mientras se ve el preview o se
 //! emite; en directo lo codifica en H.264 por VA-API y lo reparte a los
 //! destinos RTMP con el `Broadcaster` de Midulive. La pantalla llega del portal
-//! de Wayland por PipeWire (`capture.rs`). Todavía sin audio, sin lienzo
-//! vertical, sin grabación ni Enhanced Broadcasting.
+//! de Wayland por PipeWire (`capture.rs`); el micro y el audio del sistema, de
+//! PipeWire, y se mezclan y codifican en AAC con el mezclador de Midulive.
+//! Todavía sin lienzo vertical, sin grabación ni Enhanced Broadcasting.
 
 use super::audio::Mixer;
 use super::capture::ScreenCapture;
+use super::devices::AudioCapture;
 use super::compositor;
 use super::enhanced::EnhancedState;
 use super::flv::{self, StreamInfo};
@@ -103,6 +105,13 @@ struct Screen {
     failed: bool,
 }
 
+/// Micro y audio del sistema abiertos (el micro, con el dispositivo pedido).
+#[derive(Default)]
+struct AudioSessions {
+    mic: Option<(Option<String>, AudioCapture)>,
+    system: Option<AudioCapture>,
+}
+
 /// Sin preview pintado en este tiempo (ventana oculta) se deja de componer.
 const PREVIEW_IDLE: Duration = Duration::from_millis(1500);
 
@@ -119,6 +128,7 @@ struct Inner {
     render_fps_x100: AtomicU32,
     frames_lagged: AtomicU64,
     screen: Mutex<Screen>,
+    audio: Mutex<AudioSessions>,
     preview_seen_ns: AtomicU64,
     running: AtomicBool,
 }
@@ -144,13 +154,15 @@ impl Engine {
             render_fps_x100: AtomicU32::new(0),
             frames_lagged: AtomicU64::new(0),
             screen: Mutex::default(),
+            audio: Mutex::default(),
             preview_seen_ns: AtomicU64::new(0),
             running: AtomicBool::new(true),
         };
-        log::info!("Motor de Linux (fase 3): colores y pantalla en CPU, H.264 por GStreamer, sin audio");
+        log::info!("Motor de Linux (fase 5): colores y pantalla en CPU, H.264 y AAC por GStreamer");
         let engine = Self { inner: Arc::new(inner) };
         engine.spawn_render();
         engine.sync_screen();
+        engine.apply_audio(&config.audio);
         (engine, rx)
     }
 
@@ -263,6 +275,32 @@ impl Engine {
         let mixer = &self.inner.mixer;
         mixer.mic.set_volume(audio.mic_volume);
         mixer.mic.set_muted(audio.mic_muted);
+        mixer.mic.set_voice_processing(audio.voice_processing);
+        mixer.system.set_volume(audio.system_volume);
+        mixer.system.set_muted(audio.system_muted);
+        let mut sessions = self.inner.audio.lock();
+        let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
+        let have_mic = sessions.mic.as_ref().map(|(device, _)| device.clone());
+        if want_mic != have_mic {
+            sessions.mic = None;
+            mixer.mic.clear();
+            if let Some(device) = want_mic {
+                match AudioCapture::microphone(device.as_deref(), mixer.mic.clone()) {
+                    Ok(capture) => sessions.mic = Some((device, capture)),
+                    Err(e) => log::warn!("Sin micrófono: {e:#}"),
+                }
+            }
+        }
+        if audio.system_enabled != sessions.system.is_some() {
+            sessions.system = None;
+            mixer.system.clear();
+            if audio.system_enabled {
+                match AudioCapture::system(mixer.system.clone()) {
+                    Ok(capture) => sessions.system = Some(capture),
+                    Err(e) => log::warn!("Sin audio del sistema: {e:#}"),
+                }
+            }
+        }
     }
 
     pub fn check_audio_devices(&self) {}
@@ -372,16 +410,45 @@ impl Engine {
             height: video.height,
             fps: video.fps,
             video_kbps: bitrate_kbps,
-            audio_kbps: 0,
+            audio_kbps: config.output.audio_bitrate_kbps,
             hevc: false,
         }));
         *broadcaster.write() = Some(b);
 
-        *self.inner.session.lock() = Some(Session { started: Instant::now(), encoder, broadcaster, bitrate_kbps });
+        // El audio marca el inicio: sus tiempos y los del vídeo cuentan desde aquí.
+        let audio_out = |broadcaster: &Arc<RwLock<Option<Broadcaster>>>| -> super::audio::AudioSinkFn {
+            let broadcaster = broadcaster.clone();
+            Box::new(move |pkt| {
+                if let Some(b) = broadcaster.read().as_ref() {
+                    b.push(&pkt);
+                }
+            })
+        };
+        let audio_kbps = config.output.audio_bitrate_kbps;
+        let started = match self.inner.mixer.start_encoding(audio_kbps, audio_out(&broadcaster)) {
+            Ok(started) => started,
+            Err(e) => {
+                encoder.stop();
+                if let Some(b) = broadcaster.write().take() {
+                    b.stop();
+                }
+                return Err(e);
+            }
+        };
+        // Destinos que piden otra frecuencia (Instagram, 44,1 kHz): una codificación más.
+        let mut rates: Vec<u32> = main.iter().map(|d| d.platform.audio_rate()).filter(|r| *r != 48_000).collect();
+        rates.dedup();
+        for rate in rates {
+            if let Err(e) = self.inner.mixer.add_rate(rate, audio_kbps, audio_out(&broadcaster)) {
+                log::warn!("Sin audio a {rate} Hz: {e:#}");
+            }
+        }
+
+        *self.inner.session.lock() = Some(Session { started, encoder, broadcaster, bitrate_kbps });
         let names: Vec<&str> = main.iter().map(|d| d.name.as_str()).collect();
         log::info!(
-            "Emisión iniciada: {} · {}×{}@{} · {} kbps · sin audio",
-            names.join(", "), video.width, video.height, video.fps, bitrate_kbps,
+            "Emisión iniciada: {} · {}×{}@{} · {} kbps · audio {} kbps",
+            names.join(", "), video.width, video.height, video.fps, bitrate_kbps, audio_kbps,
         );
         Ok(())
     }
@@ -466,6 +533,7 @@ impl Engine {
 
     pub fn stop_stream(&self) {
         let Some(session) = self.inner.session.lock().take() else { return };
+        self.inner.mixer.stop_encoding();
         session.encoder.stop();
         if let Some(b) = session.broadcaster.write().take() {
             b.stop();
@@ -533,6 +601,7 @@ impl Engine {
         self.stop_stream();
         self.inner.running.store(false, Ordering::Release);
         self.inner.screen.lock().capture = None;
+        *self.inner.audio.lock() = AudioSessions::default();
         self.inner.mixer.shutdown();
     }
 }

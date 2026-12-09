@@ -118,8 +118,17 @@ impl VideoEncoder {
                     let Some(buffer) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
                     let Ok(map) = buffer.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                    let pts = buffer.pts().map(|t| t.mseconds());
-                    let dts = buffer.dts().map(|t| t.mseconds()).or(pts).unwrap_or(0);
+                    // Los codificadores de GStreamer adelantan el segmento 1000 horas para
+                    // que el DTS nunca sea negativo: el tiempo de ejecución lo deshace y
+                    // vuelve al reloj de la emisión (el mismo del audio).
+                    let segment = sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>().cloned());
+                    let running = |t: Option<gst::ClockTime>| match (&segment, t) {
+                        (Some(segment), Some(t)) => segment.to_running_time(t).or(Some(t)),
+                        (None, t) => t,
+                        (_, None) => None,
+                    };
+                    let pts = running(buffer.pts()).map(|t| t.mseconds());
+                    let dts = running(buffer.dts()).map(|t| t.mseconds()).or(pts).unwrap_or(0);
                     let cts = pts.map_or(0, |p| p as i64 - dts as i64) as i32;
                     let data = map.as_slice();
                     let packet = flv::video_frame_track(data.len(), keyframe, dts as u32, cts, false, 0, |dst| {

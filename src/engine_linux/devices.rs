@@ -1,9 +1,17 @@
 //! Pantallas, ventanas, cámaras y micrófonos.
 //!
-//! En Linux la pantalla se elige en el diálogo del portal (fase 3) y cámaras y
-//! micrófonos llegarán por PipeWire (fase 5). Hasta entonces, listas vacías.
+//! En Linux la pantalla se elige en el diálogo del portal (ver `capture.rs`).
+//! Micrófonos y audio del sistema llegan de PipeWire por GStreamer: la lista
+//! sale del monitor de dispositivos y el id de cada micro es su `node.name`
+//! (estable entre reinicios). Las cámaras, más adelante.
 
+use super::audio::AudioInput;
+use anyhow::{Context, Result, anyhow};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
@@ -62,12 +70,97 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
     Vec::new()
 }
 
+/// Micrófonos (fuentes de audio de PipeWire que no son monitores de una salida).
 pub fn list_microphones() -> Vec<DeviceInfo> {
-    Vec::new()
+    if gst::init().is_err() {
+        return Vec::new();
+    }
+    let monitor = gst::DeviceMonitor::new();
+    monitor.add_filter(Some("Audio/Source"), None);
+    if monitor.start().is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for device in monitor.devices() {
+        let Some(props) = device.properties() else { continue };
+        let Ok(id) = props.get::<String>("node.name") else { continue };
+        if id.ends_with(".monitor") {
+            continue;
+        }
+        out.push(DeviceInfo { id, name: device.display_name().to_string() });
+    }
+    monitor.stop();
+    out
 }
 
+/// El micro por defecto del sistema: el que abre `pulsesrc` sin dispositivo.
+/// Su nombre no se consulta (haría falta preguntar a PipeWire); vale el primero.
 pub fn default_microphone() -> Option<DeviceInfo> {
-    None
+    list_microphones().into_iter().next()
+}
+
+/// Captura de audio (micro o lo que suena en el equipo) hacia una entrada del
+/// mezclador, en f32 estéreo a 48 kHz. Se cierra al soltarla.
+pub struct AudioCapture {
+    pipeline: gst::Pipeline,
+}
+
+impl AudioCapture {
+    /// `device`: `node.name` de un micro; `None`, el micro por defecto.
+    pub fn microphone(device: Option<&str>, input: Arc<AudioInput>) -> Result<Self> {
+        let source = match device {
+            Some(id) => format!("pulsesrc device={}", quote(id)),
+            None => "pulsesrc".to_string(),
+        };
+        Self::start(&source, input, "micrófono")
+    }
+
+    /// Lo que suena en el equipo: el monitor de la salida por defecto.
+    pub fn system(input: Arc<AudioInput>) -> Result<Self> {
+        Self::start("pulsesrc device=@DEFAULT_MONITOR@", input, "audio del sistema")
+    }
+
+    fn start(source: &str, input: Arc<AudioInput>, what: &str) -> Result<Self> {
+        gst::init().context("GStreamer no arranca")?;
+        let description = format!(
+            "{source} buffer-time=40000 latency-time=10000 ! audioconvert ! audioresample !              audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2 !              appsink name=sink sync=false max-buffers=50"
+        );
+        let pipeline = gst::parse::launch(&description)
+            .with_context(|| format!("no se pudo montar la captura de {what}"))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("la captura de {what} no es un gst::Pipeline"))?;
+        let sink = pipeline
+            .by_name("sink")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or_else(|| anyhow!("falta appsink"))?;
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(map) = sample.buffer().and_then(|b| b.map_readable().ok()) {
+                        let (samples, _) = map.as_slice().as_chunks::<4>();
+                        let pcm: Vec<f32> = samples.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                        input.push_interleaved(&pcm, 2, None);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        pipeline.set_state(gst::State::Playing).with_context(|| format!("la captura de {what} no arranca"))?;
+        log::info!("Capturando {what} ({source})");
+        Ok(Self { pipeline })
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+/// Valor entre comillas para la descripción de un pipeline de GStreamer.
+fn quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 pub fn name_from_unique_id(_id: &str) -> Option<String> {

@@ -223,13 +223,19 @@ pub fn run(args: &[String]) -> i32 {
         if !tone {
             return;
         }
+        // Las muestras siguen al reloj, no al `sleep` (que en Linux siempre se pasa
+        // un poco: con 480 muestras por vuelta faltaría señal y habría huecos).
+        let start = std::time::Instant::now();
         let mut n = 0u64;
         loop {
-            let block: Vec<f32> = (0..480)
-                .map(|i| (((n + i) as f32 / 48000.0) * 440.0 * std::f32::consts::TAU).sin() * 0.3)
-                .collect();
-            n += 480;
-            mic.push_interleaved(&block, 1, None);
+            let due = start.elapsed().as_nanos() as u64 * 48_000 / 1_000_000_000;
+            if due > n {
+                let block: Vec<f32> = (n..due)
+                    .map(|i| ((i as f32 / 48000.0) * 440.0 * std::f32::consts::TAU).sin() * 0.3)
+                    .collect();
+                n = due;
+                mic.push_interleaved(&block, 1, None);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     });
