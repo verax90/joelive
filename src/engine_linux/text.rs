@@ -662,3 +662,52 @@ pub fn sample_messages() -> Vec<crate::config::ChatMessage> {
     })
     .collect()
 }
+
+/// La tarjeta de un rótulo: una barra de color a la izquierda y, junto a ella,
+/// el título en negrita y debajo el subtítulo, sobre un fondo redondeado.
+pub fn lower_third_card(l: &crate::config::LowerThird) -> Option<Bitmap> {
+    let size = l.size.clamp(8.0, 400.0);
+    let (pad_x, pad_y) = ((size * 0.55).round(), (size * 0.4).round());
+    let bar = (size * 0.22).round().max(4.0);
+    let between = (size * 0.08).round();
+    let mut guard = FONTS.lock();
+    let (fonts, cache) = &mut *guard;
+    let sans = Family::SansSerif;
+    let title = word_bitmap(fonts, cache, l.title.trim(), size, sans, Weight::BOLD, l.rgb);
+    let subtitle = word_bitmap(fonts, cache, l.subtitle.trim(), (size * 0.58).round(), sans, Weight::MEDIUM, l.rgb);
+    drop(guard);
+    if title.is_none() && subtitle.is_none() {
+        return None;
+    }
+    let dims = |b: &Option<Bitmap>| b.as_ref().map_or((0.0, 0.0), |b| (b.width as f32, b.height as f32));
+    let ((tw, th), (sw, sh)) = (dims(&title), dims(&subtitle));
+    let gap = if title.is_some() && subtitle.is_some() { between } else { 0.0 };
+    let text_h = th + gap + sh;
+    let (w, h) = ((bar + pad_x * 2.0 + tw.max(sw)).ceil(), (text_h + pad_y * 2.0).ceil());
+    let radius = (size * 0.22).round();
+    let mut card = Bitmap::new(w as u32, h as u32);
+    card.fill_rounded((0.0, 0.0, w, h), radius, l.bg_rgb, l.bg_opacity.clamp(0.0, 1.0));
+    // La barra va pegada al borde izquierdo, del alto de la tarjeta.
+    card.fill_rounded((0.0, 0.0, bar + radius, h), radius, l.accent_rgb, 1.0);
+    card.fill_rounded((bar, 0.0, radius, h), 0.0, l.bg_rgb, 1.0);
+    if l.bg_opacity < 1.0 {
+        // Sin dejar el trozo tapado más opaco que el resto del fondo.
+        let mut redo = Bitmap::new(w as u32, h as u32);
+        redo.fill_rounded((0.0, 0.0, w, h), radius, l.bg_rgb, l.bg_opacity.clamp(0.0, 1.0));
+        for y in 0..card.height {
+            for x in bar as u32..(bar + radius) as u32 {
+                let at = ((y * card.width + x) * 4) as usize;
+                card.rgba[at..at + 4].copy_from_slice(&redo.rgba[at..at + 4]);
+            }
+        }
+    }
+    let left = (bar + pad_x) as i32;
+    if let Some(t) = &title {
+        card.draw(t, left, pad_y as i32, |_, _| 1.0);
+    }
+    if let Some(s) = &subtitle {
+        // Algo más suave que el título.
+        card.draw(s, left, (pad_y + th + gap) as i32, |_, _| 0.78);
+    }
+    Some(card)
+}

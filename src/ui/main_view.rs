@@ -3229,6 +3229,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::ChatFeed(_) => AppIcon::MessagesSquare.icon(),
         SourceKind::Browser(_) => lucide("globe"),
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
+        SourceKind::LowerThird(_) => lucide("id-card"),
     }
 }
 
@@ -3313,6 +3314,7 @@ impl Dock {
                     .item(item(tr("Texto", "Text"), AppIcon::Type.icon(), dialogs::NewSource::Text))
                     .item(item("Color", Icon::new(IconName::Palette), dialogs::NewSource::Color))
                     .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
+                    .item(item(tr("Rótulo", "Lower third"), lucide("id-card"), dialogs::NewSource::LowerThird))
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))

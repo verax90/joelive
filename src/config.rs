@@ -858,6 +858,38 @@ pub enum SourceKind {
     Browser(BrowserSource),
     /// Suscripciones y regalos de Twitch: sólo salen en la emisión de Twitch.
     TwitchAlerts(TwitchAlertStyle),
+    /// «Rótulo»: título y subtítulo que entran deslizándose al mostrarlo y
+    /// salen al ocultarlo.
+    LowerThird(LowerThird),
+}
+
+/// Un rótulo: tu nombre, el tema del directo… Las medidas van en píxeles de lienzo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LowerThird {
+    pub title: String,
+    pub subtitle: String,
+    /// Tamaño de letra del título (el subtítulo va a algo más de la mitad).
+    pub size: f32,
+    pub rgb: u32,
+    /// Color de la barra de la izquierda.
+    pub accent_rgb: u32,
+    pub bg_rgb: u32,
+    pub bg_opacity: f32,
+}
+
+impl Default for LowerThird {
+    fn default() -> Self {
+        Self {
+            title: tr("Tu nombre", "Your name").into(),
+            subtitle: tr("De qué va el directo", "What the stream is about").into(),
+            size: 48.0,
+            rgb: 0xFFFFFF,
+            accent_rgb: 0x9146FF,
+            bg_rgb: 0x101116,
+            bg_opacity: 0.9,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1255,6 +1287,7 @@ impl SourceKind {
                 | SourceKind::Chat(_)
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
+                | SourceKind::LowerThird(_)
         )
     }
 
@@ -1290,6 +1323,7 @@ impl SourceKind {
             SourceKind::ChatFeed(_) => "Chat",
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
+            SourceKind::LowerThird(_) => tr("Rótulo", "Lower third"),
         }
     }
 }
@@ -1565,6 +1599,12 @@ impl Source {
             SourceKind::Chat(_) => chat_rect(cw, ch),
             SourceKind::ChatFeed(_) => chat_feed_rect(cw, ch),
             SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
+            // Abajo a la izquierda; la tarjeta se pega a su esquina inferior izquierda.
+            SourceKind::LowerThird(_) => {
+                let k = ch / 1080.0;
+                let (w, h) = ((cw * 0.5).round(), (200.0 * k).round());
+                ((64.0 * k).round(), (ch - h - 72.0 * k).round(), w, h)
+            }
             _ => (0.0, 0.0, cw, ch),
         };
         Self {
@@ -1950,6 +1990,11 @@ impl Config {
                         style.bg_opacity = finite_clamp(style.bg_opacity, default.bg_opacity, 0.0, 1.0);
                         let durations = TwitchAlertStyle::DURATION_SECS;
                         style.duration_secs = style.duration_secs.clamp(*durations.start(), *durations.end());
+                    }
+                    SourceKind::LowerThird(l) => {
+                        let default = LowerThird::default();
+                        l.size = finite_clamp(l.size, default.size, 8.0, 400.0);
+                        l.bg_opacity = finite_clamp(l.bg_opacity, default.bg_opacity, 0.0, 1.0);
                     }
                     SourceKind::Countdown(c) => {
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);

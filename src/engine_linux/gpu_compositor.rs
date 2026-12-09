@@ -87,6 +87,8 @@ enum TexKey {
     Feed(u64, u64),
     /// Panel de fondo de una fuente «Chat»: tamaño y estilo.
     Panel(u32, u32, String),
+    /// Tarjeta de un rótulo, por id de la fuente.
+    Third(u64),
 }
 
 /// La transición en curso: escena saliente, progreso (0..1) y tipo.
@@ -131,6 +133,8 @@ pub struct GpuCompositor {
     pub native_sizes: HashMap<u64, (f32, f32)>,
     /// Estado de cada fuente «Chat», por id.
     feeds: HashMap<u64, Feed>,
+    /// Estado de cada rótulo, por id.
+    thirds: HashMap<u64, Third>,
     /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
     timings: Option<Timings>,
 }
@@ -279,6 +283,7 @@ impl GpuCompositor {
             chat_rect: None,
             native_sizes: HashMap::new(),
             feeds: HashMap::new(),
+            thirds: HashMap::new(),
             adapter: info.name.clone(),
             timings: std::env::var_os("JOELIVE_TIMINGS").map(|_| Timings::default()),
         };
@@ -507,6 +512,36 @@ impl GpuCompositor {
         quads.push((Quad { dst, uv: [0.0, from / ih, 1.0, to / ih], color: [opacity; 4] }, feed.key.clone()));
     }
 
+    /// El rótulo, pegado abajo a la izquierda de su caja: entra deslizándose
+    /// desde la izquierda al mostrarlo y sale por donde vino al ocultarlo.
+    fn lower_third_quads(
+        &mut self, id: u64, l: &crate::config::LowerThird, layout: &crate::config::Layout, opacity: f32, (cw, ch): (f32, f32),
+        quads: &mut Vec<(Quad, TexKey)>,
+    ) {
+        let now = std::time::Instant::now();
+        let third = self.thirds.entry(id).or_insert_with(|| Third::new(layout.visible, now));
+        third.set(layout.visible, now);
+        let progress = third.progress(now);
+        let drawn = format!("{l:?}");
+        if third.drawn != drawn {
+            third.drawn = drawn;
+            let tex = super::text::lower_third_card(l).map(|b| self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba));
+            self.textures.insert(TexKey::Third(id), tex);
+        }
+        if progress <= 0.0 {
+            return;
+        }
+        let Some(Some(tex)) = self.textures.get(&TexKey::Third(id)) else { return };
+        let (iw, ih) = (tex.width as f32, tex.height as f32);
+        let fit = (layout.w / iw).min(layout.h / ih).min(1.0);
+        let (w, h) = (iw * fit, ih * fit);
+        let shown = 1.0 - (1.0 - progress).powi(3);
+        let x = layout.x - (1.0 - shown) * (layout.x + w + 40.0);
+        let y = layout.y + layout.h - h;
+        let alpha = opacity * (progress * 2.0).min(1.0);
+        quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, TexKey::Third(id)));
+    }
+
     /// Textura de algo que cambia a menudo (cuenta atrás, chat): se guardan las últimas.
     fn ensure_transient(&mut self, key: TexKey, draw: impl FnOnce() -> Option<super::text::Bitmap>) -> TexKey {
         if !self.textures.contains_key(&key) {
@@ -529,6 +564,11 @@ impl GpuCompositor {
         let (cw, ch) = (width as f32, height as f32);
         for source in &scene.sources {
             let layout = source.layout(canvas);
+            if let SourceKind::LowerThird(l) = &source.kind {
+                // Se sigue pintando oculto mientras sale.
+                self.lower_third_quads(source.id, l, &layout, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
+                continue;
+            }
             if !layout.visible {
                 continue;
             }
@@ -746,6 +786,46 @@ fn premultiply(rgba: &mut [u8]) {
         let a = u16::from(px[3]);
         for c in &mut px[..3] {
             *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Lo que tarda un rótulo en entrar y en salir.
+const THIRD_IN: std::time::Duration = std::time::Duration::from_millis(600);
+const THIRD_OUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Si un rótulo está a la vista y cuánto ha entrado.
+struct Third {
+    shown: bool,
+    since: std::time::Instant,
+    /// Cuánto había entrado (0..1) al cambiar.
+    from: f32,
+    /// El rótulo de la textura que tiene (para rehacerla si cambia).
+    drawn: String,
+}
+
+impl Third {
+    /// La primera vez que se ve, ya está en su sitio (o fuera): no se anima
+    /// al abrir la app ni al cambiar de escena.
+    fn new(shown: bool, now: std::time::Instant) -> Self {
+        Self { shown, since: now, from: if shown { 1.0 } else { 0.0 }, drawn: String::new() }
+    }
+
+    fn progress(&self, now: std::time::Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
+        if self.shown {
+            (self.from + elapsed / THIRD_IN.as_secs_f32()).min(1.0)
+        } else {
+            (self.from - elapsed / THIRD_OUT.as_secs_f32()).max(0.0)
+        }
+    }
+
+    /// Al mostrarlo u ocultarlo, sigue desde donde esté.
+    fn set(&mut self, shown: bool, now: std::time::Instant) {
+        if shown != self.shown {
+            self.from = self.progress(now);
+            self.shown = shown;
+            self.since = now;
         }
     }
 }
@@ -1134,5 +1214,45 @@ mod tests {
         let feed = &gpu.feeds[&100];
         assert!(feed.entering > 0.0 && feed.entrance() < 1.0, "el nuevo está entrando");
         assert_eq!(feed.keys, vec![2, 1]);
+    }
+
+    #[test]
+    fn lower_third_slides_out_when_hidden_and_back_in_when_shown() {
+        let Ok(mut gpu) = GpuCompositor::new() else { return };
+        let (w, h) = (1280u32, 720u32);
+        let mut scene = Scene::new("rótulo");
+        scene.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x2E7D32 }, (w, h)));
+        let third = crate::config::LowerThird { title: "Jose Vera".into(), subtitle: "Haciendo Joelive en Rust".into(), ..Default::default() };
+        scene.sources.push(Source::new("rótulo", SourceKind::LowerThird(third), (w, h)));
+        let green = [0x2E, 0x7D, 0x32];
+        // Lo más a la izquierda y a la derecha que se pinta en la fila del medio del rótulo.
+        let span = |gpu: &mut GpuCompositor, scene: &Scene| -> Option<(u32, u32)> {
+            let out = gpu.compose(scene, None, Canvas::Main, w, h, &Frames::default()).unwrap();
+            if let Some(png) = std::env::var_os("JOELIVE_TEST_THIRD_PNG") {
+                let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+                image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
+            }
+            let y = h - 48 - 40;
+            let xs: Vec<u32> = (0..w).filter(|&x| {
+                let at = ((y * w + x) * 4) as usize;
+                [out[at + 2], out[at + 1], out[at]] != green
+            }).collect();
+            Some((*xs.first()?, *xs.last()?))
+        };
+        let (left, right) = span(&mut gpu, &scene).expect("se ve en reposo");
+        assert!(left >= 40 && left <= 50 && right > 300, "abajo a la izquierda: {left}..{right}");
+        // Oculto: a medias está más a la izquierda; al acabar, no está.
+        scene.sources[1].visible = false;
+        span(&mut gpu, &scene);
+        std::thread::sleep(THIRD_OUT / 2);
+        let (_, moving) = span(&mut gpu, &scene).expect("aún sale");
+        assert!(moving < right, "se va hacia la izquierda: {moving} < {right}");
+        std::thread::sleep(THIRD_OUT);
+        assert_eq!(span(&mut gpu, &scene), None, "fuera");
+        // Visible otra vez: entra y acaba en su sitio.
+        scene.sources[1].visible = true;
+        span(&mut gpu, &scene);
+        std::thread::sleep(THIRD_IN + std::time::Duration::from_millis(50));
+        assert_eq!(span(&mut gpu, &scene), Some((left, right)), "de vuelta en su sitio");
     }
 }

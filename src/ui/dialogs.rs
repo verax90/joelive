@@ -37,6 +37,7 @@ pub enum NewSource {
     Text,
     Color,
     Countdown,
+    LowerThird,
     ChatFeed,
     Chat,
     Browser,
@@ -67,6 +68,11 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             let id = m.add_source(tr("Cuenta atrás", "Countdown").into(), SourceKind::Countdown(Countdown::default()), cx);
             // La caja pasa de la estimación al tamaño real del texto, centrada.
             m.countdown_actual_size(id, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::LowerThird => {
+            let kind = SourceKind::LowerThird(crate::config::LowerThird::default());
+            let id = m.add_source(tr("Rótulo", "Lower third").into(), kind, cx);
             edit_source(m, id, window, cx);
         }
         NewSource::ChatFeed => {
@@ -356,6 +362,8 @@ struct SourceEditor {
     source_id: u64,
     name: Entity<InputState>,
     text: Option<Entity<InputState>>,
+    /// Rótulo: su subtítulo (el título va en `text` y la barra en `color`).
+    subtitle: Option<Entity<InputState>>,
     font_size: Option<Entity<InputState>>,
     color: Option<Entity<InputState>>,
     path: Option<Entity<InputState>>,
@@ -556,6 +564,7 @@ impl SourceEditor {
         };
         let name = field(source.name.clone(), tr("Nombre", "Name"), cx);
         let (mut text, mut font_size, mut color, mut path) = (None, None, None, None);
+        let mut subtitle = None;
         let (mut countdown, mut chat, mut alerts) = (None, None, None);
         let effects = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
@@ -570,6 +579,12 @@ impl SourceEditor {
                 text = Some(field(t.clone(), tr("Texto", "Text"), cx));
                 font_size = Some(field(format!("{size:.0}"), tr("Tamaño", "Size"), cx));
                 color = Some(field(format!("#{rgb:06X}"), "#RRGGBB", cx));
+            }
+            SourceKind::LowerThird(l) => {
+                text = Some(field(l.title.clone(), tr("Título", "Title"), cx));
+                subtitle = Some(field(l.subtitle.clone(), tr("Subtítulo (opcional)", "Subtitle (optional)"), cx));
+                font_size = Some(field(format!("{:.0}", l.size), tr("Tamaño", "Size"), cx));
+                color = Some(field(format!("#{:06X}", l.accent_rgb), "#RRGGBB", cx));
             }
             SourceKind::Color { rgb } => color = Some(field(format!("#{rgb:06X}"), "#RRGGBB", cx)),
             SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
@@ -691,6 +706,7 @@ impl SourceEditor {
             source_id: id,
             name,
             text,
+            subtitle,
             font_size,
             color,
             path,
@@ -719,6 +735,7 @@ impl SourceEditor {
         };
         let name = read(&self.name, cx);
         let text = self.text.as_ref().map(|s| read(s, cx));
+        let subtitle = self.subtitle.as_ref().map(|s| read(s, cx));
         let font_size = self.font_size.as_ref().and_then(|s| number(s, cx));
         let color = self.color.as_ref().and_then(|s| parse_hex_color(&read(s, cx)));
         let path = self.path.as_ref().map(|s| read(s, cx));
@@ -767,6 +784,20 @@ impl SourceEditor {
                         SourceKind::Color { rgb } => {
                             if let Some(c) = color {
                                 *rgb = c;
+                            }
+                        }
+                        SourceKind::LowerThird(l) => {
+                            if let Some(text) = text {
+                                l.title = text;
+                            }
+                            if let Some(text) = subtitle {
+                                l.subtitle = text;
+                            }
+                            if let Some(v) = font_size.filter(|v| (8.0..=400.0).contains(v)) {
+                                l.size = v;
+                            }
+                            if let Some(c) = color {
+                                l.accent_rgb = c;
                             }
                         }
                         SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
@@ -1835,10 +1866,17 @@ impl Render for SourceEditor {
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
-            .when_some(self.text.as_ref(), |el, text| el.child(row(tr("Texto", "Text"), Input::new(text), app)))
+            .when_some(self.text.as_ref(), |el, text| {
+                let label = if self.subtitle.is_some() { tr("Título", "Title") } else { tr("Texto", "Text") };
+                el.child(row(label, Input::new(text), app))
+            })
+            .when_some(self.subtitle.as_ref(), |el, text| el.child(row(tr("Subtítulo", "Subtitle"), Input::new(text), app)))
             .when(!is_countdown, |el| {
                 el.when_some(self.font_size.as_ref(), |el, size| el.child(row(tr("Tamaño (px)", "Size (px)"), Input::new(size), app)))
-                    .when_some(self.color.as_ref(), |el, color| el.child(color_row("Color", color, app)))
+                    .when_some(self.color.as_ref(), |el, color| {
+                        let label = if self.subtitle.is_some() { tr("Color de la barra", "Bar color") } else { "Color" };
+                        el.child(color_row(label, color, app))
+                    })
             })
             .when_some(self.path.as_ref(), |el, path| el.child(row(tr("Archivo", "File"), Input::new(path), app)))
             .children(browser_rows)
