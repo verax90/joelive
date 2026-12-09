@@ -16,7 +16,9 @@ pub fn client_id() -> Option<String> {
     if cfg!(test) {
         return None;
     }
-    std::env::var("MIDULIVE_TWITCH_CLIENT_ID")
+    // JOELIVE_TWITCH_CLIENT_ID primero; el nombre de Midulive también vale.
+    std::env::var("JOELIVE_TWITCH_CLIENT_ID")
+        .or_else(|_| std::env::var("MIDULIVE_TWITCH_CLIENT_ID"))
         .ok()
         .or_else(|| option_env!("MIDULIVE_TWITCH_CLIENT_ID").map(str::to_string))
         .map(|id| id.trim().to_string())

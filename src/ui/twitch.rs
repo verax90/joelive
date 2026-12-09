@@ -360,7 +360,7 @@ impl Twitch {
     pub fn begin_login(&mut self, cx: &mut Context<Self>) {
         let Some(client_id) = twitch::client_id() else {
             self.login = Login::Failed(
-                tr("Falta el Client ID de Twitch (MIDULIVE_TWITCH_CLIENT_ID).", "Twitch Client ID missing (MIDULIVE_TWITCH_CLIENT_ID).")
+                tr("Falta el Client ID de Twitch (JOELIVE_TWITCH_CLIENT_ID).", "Twitch Client ID missing (JOELIVE_TWITCH_CLIENT_ID).")
                     .into(),
             );
             cx.notify();
