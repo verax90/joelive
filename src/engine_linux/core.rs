@@ -180,6 +180,10 @@ pub struct Frames {
     pub chat: Option<ShownChat>,
     /// La alerta que se pinta en las fuentes «Alertas de Twitch».
     pub alert: Option<Shown<crate::config::TwitchAlert>>,
+    /// Los últimos mensajes del chat, para las fuentes «Chat».
+    pub messages: Arc<Vec<crate::config::ChatMessage>>,
+    /// Se está emitiendo o grabando: los mensajes de ejemplo no salen.
+    pub live: bool,
 }
 
 /// Un mensaje del chat o una alerta en pantalla, y su momento de la animación.
@@ -845,6 +849,8 @@ impl Engine {
                     // Las de prueba del editor no salen en un directo ni en una
                     // grabación (en Linux el preview es el mismo lienzo).
                     alert: inner.alert.lock().shown(Instant::now()).filter(|a| !a.message.test || session.is_none()),
+                    messages: inner.chat_messages.lock().clone(),
+                    live: session.is_some(),
                 };
                 let screen = frames.screen.as_ref();
                 if !gpu_tried && std::env::var_os("JOELIVE_CPU_COMPOSITOR").is_some() {

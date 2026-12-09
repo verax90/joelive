@@ -228,6 +228,39 @@ impl Bitmap {
         }
     }
 
+    /// Una sombra suave debajo de lo pintado (de radio `blur`, algo bajada) y
+    /// lo pintado encima. La sombra se recorta al tamaño de la imagen.
+    fn shadowed(&self, blur: f32, strength: f32) -> Bitmap {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let r = (blur / 2.0).round().max(1.0) as usize;
+        let mut alpha: Vec<f32> = self.rgba.chunks_exact(4).map(|p| f32::from(p[3])).collect();
+        // Dos pasadas de media en cada sentido: casi una gaussiana.
+        let mut tmp = vec![0.0f32; w * h];
+        for _ in 0..2 {
+            for y in 0..h {
+                for x in 0..w {
+                    let (a, b) = (x.saturating_sub(r), (x + r).min(w - 1));
+                    tmp[y * w + x] = alpha[y * w + a..=y * w + b].iter().sum::<f32>() / (2 * r + 1) as f32;
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let (a, b) = (y.saturating_sub(r), (y + r).min(h - 1));
+                    alpha[y * w + x] = (a..=b).map(|yy| tmp[yy * w + x]).sum::<f32>() / (2 * r + 1) as f32;
+                }
+            }
+        }
+        let drop = (blur * 0.45).round() as usize;
+        let mut out = Bitmap::new(self.width, self.height);
+        for y in drop..h {
+            for x in 0..w {
+                out.rgba[(y * w + x) * 4 + 3] = (alpha[(y - drop) * w + x] * strength).round().min(255.0) as u8;
+            }
+        }
+        out.draw(self, 0, 0, |_, _| 1.0);
+        out
+    }
+
     /// Rectángulo redondeado de color, con el borde suavizado.
     fn fill_rounded(&mut self, (x, y, w, h): (f32, f32, f32, f32), radius: f32, rgb: u32, alpha: f32) {
         let mut fill = Bitmap::new(w.ceil() as u32, h.ceil() as u32);
@@ -314,10 +347,19 @@ impl MessageLines {
         fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)],
         size: f32, family: Family<'_>, rgb: u32, inner: f32,
     ) -> Self {
+        Self::after(fonts, cache, text, emotes, size, family, rgb, inner, 0.0)
+    }
+
+    /// Como `new`, pero la primera línea empieza en `lead` (detrás del nombre).
+    #[allow(clippy::too_many_arguments)]
+    fn after(
+        fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)],
+        size: f32, family: Family<'_>, rgb: u32, inner: f32, lead: f32,
+    ) -> Self {
         let (emote, space) = ((size * 1.35).round(), (size * 0.28).round());
         let mut lines = Vec::new();
         let mut line: Vec<(f32, Option<Bitmap>, Option<Emote>)> = Vec::new();
-        let mut x = 0.0f32;
+        let mut x = lead;
         for piece in pieces(text, emotes) {
             let (bitmap, width, emote_bytes) = match piece {
                 Piece::Word(word) => {
@@ -328,11 +370,11 @@ impl MessageLines {
                 }
                 Piece::Emote(bytes) => (None, emote, Some(bytes)),
             };
-            if !line.is_empty() && x + space + width > inner {
+            if x > 0.0 && x + space + width > inner {
                 lines.push((std::mem::take(&mut line), x));
                 x = 0.0;
             }
-            let gap = if line.is_empty() { 0.0 } else { space };
+            let gap = if x > 0.0 { space } else { 0.0 };
             line.push((x + gap, bitmap, emote_bytes));
             x += gap + width;
         }
@@ -494,4 +536,129 @@ pub fn alert_card(alert: &crate::config::TwitchAlert, style: &crate::config::Twi
     }
     message.draw(&mut card, pad_x, pad_y + header_h + spacing);
     Some(card)
+}
+
+/// Logo de una plataforma para el chat (ya descodificado y a su tamaño).
+fn platform_logo(platform: crate::config::Platform, size: u32) -> Option<Bitmap> {
+    use crate::config::Platform;
+    let file: &[u8] = match platform {
+        Platform::Twitch => include_bytes!("../../resources/platforms/twitch.png"),
+        Platform::YouTube => include_bytes!("../../resources/platforms/youtube.png"),
+        _ => return None,
+    };
+    picture(file, size, size)
+}
+
+/// Un mensaje de la fuente «Chat», de como mucho `width` píxeles: el logo de su
+/// plataforma, el nombre y el texto seguido, partido en líneas. Con fondo de
+/// burbuja o sin fondo (y, si se pide, con sombra). Medidas como en Midulive.
+pub fn feed_message(message: &crate::config::ChatMessage, style: &crate::config::ChatFeed, width: f32) -> Option<Bitmap> {
+    use crate::config::ChatBackground;
+    let chat = &message.content;
+    let size = style.size.clamp(8.0, 400.0);
+    // Un Super Chat lleva siempre su color.
+    let fill = match (chat.background, style.background) {
+        (Some(rgb), _) => Some((rgb, 1.0)),
+        (None, ChatBackground::Bubbles) => Some((style.bg_rgb, style.bg_opacity.clamp(0.0, 1.0))),
+        (None, _) => None,
+    };
+    let (text_rgb, name_rgb) = match chat.background {
+        Some(_) => (chat.color, chat.color),
+        None => (style.rgb, style.name_rgb.unwrap_or(chat.color)),
+    };
+    let shadow = if style.shadow && chat.background.is_none() { size * 0.2 } else { 0.0 };
+    // Sin fondo, sólo el hueco para que la sombra no se corte.
+    let (pad_x, pad_y) = match fill {
+        Some(_) => ((size * 0.5).round(), (size * 0.32).round()),
+        None => (shadow.ceil(), (shadow * 0.75).ceil()),
+    };
+    let family = family_of(style.font);
+    let logo_size = (size * 0.9).round();
+    let logo = if style.logos { platform_logo(message.platform, logo_size as u32) } else { None };
+    let name_x = if logo.is_some() { logo_size + (size * 0.3).round() } else { 0.0 };
+    let inner = (width - pad_x * 2.0).max(size);
+
+    let mut guard = FONTS.lock();
+    let (fonts, cache) = &mut *guard;
+    let name = word_bitmap(fonts, cache, chat.name.trim(), size, family, Weight::BOLD, name_rgb);
+    let lead = name_x + name.as_ref().map_or(0.0, |n| n.width as f32);
+    let message_lines = MessageLines::after(fonts, cache, &chat.text, &chat.emotes, size, family, text_rgb, inner, lead);
+    drop(guard);
+    if name.is_none() && message_lines.is_empty() {
+        return None;
+    }
+    // La primera línea es al menos tan alta como el nombre y el logo.
+    let name_h = name.as_ref().map_or(0.0, |n| n.height as f32).max(if logo.is_some() { logo_size } else { 0.0 });
+    let first = message_lines.lines.first().map_or(0.0, |(parts, _)| message_lines.line_height(parts)).max(name_h);
+    let rest: f32 = message_lines.lines.iter().skip(1).map(|(parts, _)| message_lines.line_height(parts)).sum();
+    let lines_w = message_lines.width().max(lead);
+    let (w, h) = ((lines_w + pad_x * 2.0).min(width).ceil(), (first + rest + pad_y * 2.0).ceil());
+    let mut card = Bitmap::new(w as u32, h as u32);
+    if let Some((rgb, alpha)) = fill {
+        card.fill_rounded((0.0, 0.0, w, h), style.bg_radius, rgb, alpha);
+    }
+    let centered = |height: f32| (pad_y + ((first - height) / 2.0).round()) as i32;
+    if let Some(logo) = &logo {
+        card.draw(logo, pad_x as i32, centered(logo.height as f32), |_, _| 1.0);
+    }
+    if let Some(name) = &name {
+        card.draw(name, (pad_x + name_x) as i32, centered(name.height as f32), |_, _| 1.0);
+    }
+    // La primera línea, centrada en su alto; las demás, debajo.
+    let mut lines = message_lines;
+    if !lines.lines.is_empty() {
+        let head = MessageLines { lines: vec![lines.lines.remove(0)], emote: lines.emote };
+        let own = head.height();
+        head.draw(&mut card, pad_x, pad_y + ((first - own) / 2.0).round());
+    }
+    lines.draw(&mut card, pad_x, pad_y + first);
+    Some(if shadow > 0.0 { card.shadowed(shadow, 0.9) } else { card })
+}
+
+/// Las tarjetas apiladas en una imagen de `width` de ancho, la primera abajo
+/// del todo, separadas por `gap`.
+pub fn feed_column(rows: &[&Bitmap], width: u32, gap: u32) -> Option<Bitmap> {
+    let height = rows.iter().map(|r| r.height + gap).sum::<u32>().checked_sub(gap)?;
+    let mut column = Bitmap::new(width, height.max(1));
+    let mut bottom = height as i32;
+    for row in rows {
+        bottom -= row.height as i32;
+        column.draw(row, 0, bottom, |_, _| 1.0);
+        bottom -= gap as i32;
+    }
+    Some(column)
+}
+
+/// Un panel de fondo redondeado de `w`×`h`.
+pub fn panel(w: f32, h: f32, radius: f32, rgb: u32, alpha: f32) -> Bitmap {
+    let mut b = Bitmap::new(w.max(1.0) as u32, h.max(1.0) as u32);
+    b.fill_rounded((0.0, 0.0, w, h), radius, rgb, alpha);
+    b
+}
+
+/// Lo que se ve al colocar la fuente «Chat» si el chat está vacío, en el
+/// idioma de la interfaz. Nunca sale en el directo ni en la grabación.
+pub fn sample_messages() -> Vec<crate::config::ChatMessage> {
+    use crate::config::{ChatHighlight, ChatMessage, Platform};
+    use crate::i18n::tr;
+    [
+        (Platform::Twitch, "ana_dev", 0xFF8FB1, tr("¡Hola a todos! 👋", "Hi everyone! 👋")),
+        (Platform::YouTube, "@carlos", 0x7FB2FF, tr("¿Qué toca hoy?", "What's on today?")),
+        (Platform::Twitch, "lucia", 0x6FE3C1, tr("Qué ganas de empezar 🔥", "Can't wait to get started 🔥")),
+        (Platform::YouTube, "@pablo", 0xFFC46B, tr("Se ve y se oye perfecto, gracias por el directo", "Looks and sounds perfect, thanks for the stream")),
+        (Platform::Twitch, "marta", 0xC4A1FF, tr("Saludos desde Barcelona", "Greetings from Barcelona")),
+        (
+            Platform::YouTube,
+            tr("@ejemplo", "@example"),
+            0xFF9D7A,
+            tr("Así se verá tu chat. Estos mensajes no salen en el directo.", "This is how your chat will look. These messages never go out on stream."),
+        ),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|((platform, name, color, text), key)| ChatMessage {
+        platform,
+        content: ChatHighlight { key, name: name.into(), color, text: text.into(), ..Default::default() },
+    })
+    .collect()
 }

@@ -16,6 +16,7 @@ use super::capture::Frame;
 use super::core::Frames;
 use crate::config::{Canvas, Scene, SourceKind, TransitionKind, contain};
 use anyhow::{Context, Result, anyhow};
+use std::sync::Arc;
 use std::collections::HashMap;
 
 const SHADER: &str = r#"
@@ -82,6 +83,10 @@ enum TexKey {
     Chat(u64, bool, usize, u32, u32),
     /// Tarjeta de una alerta: alerta, si ya tiene avatar, emojis con imagen, ancho y estilo.
     Alert(u64, bool, usize, u32, String),
+    /// Columna de mensajes de una fuente «Chat»: id de la fuente y versión.
+    Feed(u64, u64),
+    /// Panel de fondo de una fuente «Chat»: tamaño y estilo.
+    Panel(u32, u32, String),
 }
 
 /// La transición en curso: escena saliente, progreso (0..1) y tipo.
@@ -124,6 +129,8 @@ pub struct GpuCompositor {
     /// Tamaño nativo (píxeles) de cada fuente con imagen del último lienzo,
     /// por id: lo usa «Ajustar al lienzo».
     pub native_sizes: HashMap<u64, (f32, f32)>,
+    /// Estado de cada fuente «Chat», por id.
+    feeds: HashMap<u64, Feed>,
     /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
     timings: Option<Timings>,
 }
@@ -271,6 +278,7 @@ impl GpuCompositor {
             cards: Default::default(),
             chat_rect: None,
             native_sizes: HashMap::new(),
+            feeds: HashMap::new(),
             adapter: info.name.clone(),
             timings: std::env::var_os("JOELIVE_TIMINGS").map(|_| Timings::default()),
         };
@@ -450,6 +458,55 @@ impl GpuCompositor {
         self.ensure_transient(key, || super::text::alert_card(alert, style, wrap))
     }
 
+    /// Los rectángulos de una fuente «Chat»: su panel (si lo lleva) y la
+    /// columna de mensajes, que se rehace cuando llegan y entra deslizándose.
+    #[allow(clippy::too_many_arguments)]
+    fn feed_quads(
+        &mut self, id: u64, style: &crate::config::ChatFeed, rect: (f32, f32, f32, f32), opacity: f32, frames: &Frames,
+        (cw, ch): (f32, f32), quads: &mut Vec<(Quad, TexKey)>,
+    ) {
+        use crate::config::ChatBackground;
+        let (mut x, mut y, mut w, mut h) = (rect.0.round(), rect.1.round(), rect.2.round(), rect.3.round());
+        if style.background == ChatBackground::Panel && w >= 1.0 && h >= 1.0 {
+            let key = TexKey::Panel(w as u32, h as u32, format!("{:?}", (style.bg_rgb, style.bg_radius.to_bits(), style.bg_opacity.to_bits())));
+            if !self.textures.contains_key(&key) {
+                let b = super::text::panel(w, h, style.bg_radius, style.bg_rgb, style.bg_opacity.clamp(0.0, 1.0));
+                let tex = self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba);
+                self.textures.insert(key.clone(), Some(tex));
+            }
+            quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [opacity; 4] }, key));
+            let pad = (style.size * 0.6).round();
+            (x, y, w, h) = (x + pad, y + pad, w - pad * 2.0, h - pad * 2.0);
+        }
+        if w < 1.0 || h < 1.0 {
+            return;
+        }
+        let size = (w as u32, h as u32);
+        let feed = self.feeds.entry(id).or_insert_with(|| Feed::new(style));
+        if let Some(column) = feed.update(style, size, &frames.messages, frames.live) {
+            let new = TexKey::Feed(id, feed.version);
+            let old = std::mem::replace(&mut feed.key, new.clone());
+            self.textures.remove(&old);
+            let tex = column.map(|b| self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba));
+            self.textures.insert(new, tex);
+        }
+        let feed = &self.feeds[&id];
+        if frames.live && feed.sample {
+            return;
+        }
+        let Some(Some(tex)) = self.textures.get(&feed.key) else { return };
+        let (iw, ih) = (tex.width as f32, tex.height as f32);
+        let bottom = y + h;
+        let top = bottom - ih + feed.entering * (1.0 - feed.entrance());
+        // Nada sale de su caja.
+        let (from, to) = ((y - top).max(0.0), (bottom - top).min(ih));
+        if to <= from {
+            return;
+        }
+        let dst = ndc((x, top + from, iw, to - from), cw, ch);
+        quads.push((Quad { dst, uv: [0.0, from / ih, 1.0, to / ih], color: [opacity; 4] }, feed.key.clone()));
+    }
+
     /// Textura de algo que cambia a menudo (cuenta atrás, chat): se guardan las últimas.
     fn ensure_transient(&mut self, key: TexKey, draw: impl FnOnce() -> Option<super::text::Bitmap>) -> TexKey {
         if !self.textures.contains_key(&key) {
@@ -519,6 +576,10 @@ impl GpuCompositor {
                     let y = y + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
                     let alpha = opacity * shown.pose.opacity;
                     quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, key));
+                    continue;
+                }
+                SourceKind::ChatFeed(style) => {
+                    self.feed_quads(source.id, style, (layout.x, layout.y, layout.w, layout.h), opacity, frames, (cw, ch), &mut quads);
                     continue;
                 }
                 SourceKind::TwitchAlerts(style) => {
@@ -686,6 +747,137 @@ fn premultiply(rgba: &mut [u8]) {
         for c in &mut px[..3] {
             *c = ((u16::from(*c) * a + 127) / 255) as u8;
         }
+    }
+}
+
+/// Lo que tardan en entrar los mensajes nuevos de una fuente «Chat».
+const FEED_SLIDE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Lo mínimo entre una tanda de mensajes y la siguiente: con un chat muy
+/// rápido, los que llegan mientras tanto entran juntos.
+const FEED_STEP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Una fuente «Chat»: los últimos mensajes en columna (el más nuevo abajo).
+/// Cada mensaje se dibuja una vez; la columna sólo se rehace cuando cambian.
+struct Feed {
+    style: crate::config::ChatFeed,
+    size: (u32, u32),
+    live: bool,
+    messages: Option<Arc<Vec<crate::config::ChatMessage>>>,
+    /// Mensajes ya dibujados, para la siguiente columna.
+    rows: Vec<(crate::config::ChatMessage, Option<Arc<super::text::Bitmap>>)>,
+    /// Claves de los que se ven y si son los de ejemplo.
+    keys: Vec<u64>,
+    sample: bool,
+    /// Alto de los que acaban de entrar (con su separación).
+    entering: f32,
+    since: std::time::Instant,
+    key: TexKey,
+    version: u64,
+}
+
+impl Feed {
+    fn new(style: &crate::config::ChatFeed) -> Self {
+        Self {
+            style: style.clone(),
+            size: (0, 0),
+            live: false,
+            messages: None,
+            rows: Vec::new(),
+            keys: Vec::new(),
+            sample: false,
+            entering: 0.0,
+            since: std::time::Instant::now() - FEED_STEP,
+            key: TexKey::Feed(0, 0),
+            version: 0,
+        }
+    }
+
+    /// Cuánto han entrado los mensajes nuevos: de 0 a 1, frenando al final.
+    fn entrance(&self) -> f32 {
+        if self.entering <= 0.0 {
+            return 1.0;
+        }
+        let t = (self.since.elapsed().as_secs_f32() / FEED_SLIDE.as_secs_f32()).min(1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Rehace la columna si toca. `Some` con la nueva (o `Some(None)` si se queda vacía).
+    fn update(
+        &mut self, style: &crate::config::ChatFeed, size: (u32, u32), messages: &Arc<Vec<crate::config::ChatMessage>>, live: bool,
+    ) -> Option<Option<super::text::Bitmap>> {
+        let restyled = self.style != *style || self.size != size;
+        let changed = live != self.live || !self.messages.as_ref().is_some_and(|m| Arc::ptr_eq(m, messages));
+        let due = restyled || (changed && self.since.elapsed() >= FEED_STEP && self.entrance() >= 1.0);
+        if !due {
+            return None;
+        }
+        if restyled {
+            // Con otro estilo o ancho, los mensajes se vuelven a dibujar y entran sin animación.
+            self.rows.clear();
+            self.keys.clear();
+        }
+        self.style = style.clone();
+        self.size = size;
+        self.live = live;
+        self.messages = Some(messages.clone());
+        self.version += 1;
+        Some(self.build(messages))
+    }
+
+    fn build(&mut self, messages: &[crate::config::ChatMessage]) -> Option<super::text::Bitmap> {
+        let style = self.style.clone();
+        let wanted = |m: &&crate::config::ChatMessage| style.platforms.includes(m.platform);
+        let sample = !self.live && !messages.iter().any(|m| wanted(&m));
+        let samples;
+        let messages = if sample {
+            samples = super::text::sample_messages();
+            samples.as_slice()
+        } else {
+            messages
+        };
+        let shown = (sample == self.sample && !self.keys.is_empty()).then(|| std::mem::take(&mut self.keys));
+        let newest = shown.as_ref().map(|keys| keys.iter().copied().max().unwrap_or(0));
+        let (width, limit, gap) = (self.size.0, self.size.1, style.gap.max(0.0).round() as u32);
+        let mut cache = std::mem::take(&mut self.rows);
+        // Del más nuevo al más antiguo: los que caben y, si entra alguno, los que se van.
+        let (mut column, mut rows, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut height, mut entering) = (0u32, 0u32);
+        let mut full = false;
+        for message in messages.iter().rev().filter(wanted) {
+            let key = message.content.key;
+            let was_shown = shown.as_ref().is_some_and(|keys| keys.contains(&key));
+            if full && !was_shown {
+                continue;
+            }
+            let row = match cache.iter().position(|(m, _)| m == message) {
+                Some(i) => cache.swap_remove(i),
+                None => (message.clone(), super::text::feed_message(message, &style, width as f32).map(Arc::new)),
+            };
+            if let Some(image) = row.1.clone() {
+                let h = image.height.min(limit);
+                full |= !keys.is_empty() && height + h > limit;
+                if !full {
+                    height += h + gap;
+                    entering += if newest.is_some_and(|newest| key > newest) { h + gap } else { 0 };
+                    keys.push(key);
+                    column.push(image);
+                } else if was_shown && entering > 0 {
+                    // Sigue en la columna para salir por arriba mientras entran los nuevos.
+                    column.push(image);
+                }
+            }
+            rows.push(row);
+            if full && entering == 0 {
+                break;
+            }
+        }
+        self.rows = rows;
+        self.keys = keys;
+        self.sample = sample;
+        self.entering = entering as f32;
+        self.since = std::time::Instant::now();
+        let refs: Vec<&super::text::Bitmap> = column.iter().map(|b| b.as_ref()).collect();
+        super::text::feed_column(&refs, width, gap)
     }
 }
 
@@ -892,5 +1084,55 @@ mod tests {
         let test = Frames { alert: Some(shown(crate::config::TwitchAlert { test: true, ..alert })), ..Frames::default() };
         let out = gpu.compose(&scene, None, Canvas::Main, w, h, &test).unwrap();
         assert_ne!(px(&out, w / 2, h / 2), green, "la de prueba se ve siempre");
+    }
+
+    #[test]
+    fn chat_feed_shows_samples_off_air_and_slides_new_messages_in() {
+        use crate::config::{ChatFeed, ChatHighlight, ChatMessage, Platform};
+        let Ok(mut gpu) = GpuCompositor::new() else { return };
+        let (w, h) = (1280u32, 720u32);
+        let mut scene = Scene::new("chat");
+        scene.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x2E7D32 }, (w, h)));
+        // Los cuatro estilos, uno al lado del otro.
+        for (ix, (_, preset)) in ChatFeed::PRESETS.into_iter().enumerate() {
+            let mut feed = Source::new("chat", SourceKind::ChatFeed(ChatFeed::default().with_preset(preset)), (w, h));
+            feed.id = 100 + ix as u64;
+            (feed.x, feed.y, feed.w, feed.h) = (20.0 + ix as f32 * 315.0, 40.0, 300.0, 640.0);
+            scene.sources.push(feed);
+        }
+        let px = |out: &[u8], x: u32, y: u32| {
+            let at = ((y * w + x) * 4) as usize;
+            [out[at + 2], out[at + 1], out[at]]
+        };
+        let green = [0x2E, 0x7D, 0x32];
+        let changed = |out: &[u8], x0: u32| (x0..x0 + 300).flat_map(|x| (40..680).map(move |y| (x, y))).filter(|&(x, y)| px(out, x, y) != green).count();
+        let empty = Frames::default();
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &empty).unwrap();
+        if let Some(png) = std::env::var_os("JOELIVE_TEST_FEED_PNG") {
+            let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
+        }
+        for ix in 0..4 {
+            assert!(changed(&out, 20 + ix * 315) > 2000, "estilo {ix}: se ven los de ejemplo");
+        }
+        // En directo, los de ejemplo no salen (el panel del estilo 1 sí).
+        let live = Frames { live: true, ..Frames::default() };
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &live).unwrap();
+        assert_eq!(changed(&out, 20), 0, "sin ejemplos en directo");
+        // Un mensaje de verdad aparece; uno nuevo entra deslizándose desde abajo.
+        let msg = |key: u64, text: &str| ChatMessage {
+            platform: Platform::Twitch,
+            content: ChatHighlight { key, name: "joedoe".into(), color: 0x9146FF, text: text.into(), ..Default::default() },
+        };
+        std::thread::sleep(FEED_STEP);
+        let one = Frames { live: true, messages: Arc::new(vec![msg(1, "hola")]), ..Frames::default() };
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &one).unwrap();
+        assert!(changed(&out, 20) > 500, "el mensaje se ve");
+        std::thread::sleep(FEED_STEP);
+        let two = Frames { live: true, messages: Arc::new(vec![msg(1, "hola"), msg(2, "¿qué tal?")]), ..Frames::default() };
+        gpu.compose(&scene, None, Canvas::Main, w, h, &two).unwrap();
+        let feed = &gpu.feeds[&100];
+        assert!(feed.entering > 0.0 && feed.entrance() < 1.0, "el nuevo está entrando");
+        assert_eq!(feed.keys, vec![2, 1]);
     }
 }
