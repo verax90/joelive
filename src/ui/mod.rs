@@ -5,6 +5,9 @@ mod clipboard;
 mod dialogs;
 mod gpu;
 mod history;
+// Joelive: el preview de Linux se pinta como imagen (en macOS, como superficie).
+#[cfg(target_os = "linux")]
+mod linux_preview;
 mod main_view;
 mod measured;
 mod meters;

@@ -7,6 +7,7 @@
 
 #[path = "../engine/audio.rs"]
 pub mod audio;
+pub mod capture;
 pub mod compositor;
 pub mod core;
 pub mod devices;

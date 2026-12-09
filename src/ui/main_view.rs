@@ -2486,7 +2486,7 @@ impl Render for PreviewView {
                                         #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
                                         #[cfg(not(target_os = "macos"))]
-                                        let _ = (rect, frame);
+                                        super::linux_preview::paint(window, *rect, frame);
                                     }
                                 }
                                 if rects.len() > 1 {

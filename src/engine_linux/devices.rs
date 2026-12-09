@@ -43,12 +43,15 @@ pub fn request_screen_permission() -> bool {
     true
 }
 
+/// En Wayland la pantalla o ventana concreta se elige en el diálogo del sistema
+/// al empezar a capturar: hay una sola entrada, «Pantalla».
 pub fn list_shareable() -> ShareableContent {
-    ShareableContent::default()
+    let display = DisplayInfo { id: 0, uuid: String::new(), width: 1920, height: 1080 };
+    ShareableContent { displays: vec![display], windows: Vec::new() }
 }
 
 pub fn display_names() -> HashMap<u32, String> {
-    HashMap::new()
+    HashMap::from([(0, crate::i18n::tr("Pantalla (se elige al capturar)", "Screen (chosen when capturing)").to_string())])
 }
 
 pub fn main_display_id() -> u32 {

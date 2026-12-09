@@ -1,12 +1,14 @@
 //! Núcleo del motor en Linux.
 //!
-//! Misma API que `src/engine/core.rs` (macOS). Fase 2: un hilo compone el
-//! lienzo principal (compositor provisional en CPU), lo codifica en H.264 por
-//! VA-API y lo reparte a los destinos RTMP con el `Broadcaster` de Midulive.
-//! Todavía sin audio, sin lienzo vertical, sin grabación ni Enhanced
-//! Broadcasting: llegan en las siguientes fases.
+//! Misma API que `src/engine/core.rs` (macOS). Un hilo compone el lienzo
+//! principal (compositor provisional en CPU) mientras se ve el preview o se
+//! emite; en directo lo codifica en H.264 por VA-API y lo reparte a los
+//! destinos RTMP con el `Broadcaster` de Midulive. La pantalla llega del portal
+//! de Wayland por PipeWire (`capture.rs`). Todavía sin audio, sin lienzo
+//! vertical, sin grabación ni Enhanced Broadcasting.
 
 use super::audio::Mixer;
+use super::capture::ScreenCapture;
 use super::compositor;
 use super::enhanced::EnhancedState;
 use super::flv::{self, StreamInfo};
@@ -21,7 +23,6 @@ use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -82,15 +83,28 @@ pub enum FrameHealth {
     Ok,
 }
 
-/// La emisión en curso: su codificador, su reparto y el hilo que compone.
+/// La emisión en curso: su codificador y su reparto.
 struct Session {
     started: Instant,
     encoder: Arc<VideoEncoder>,
     broadcaster: Arc<RwLock<Option<Broadcaster>>>,
     bitrate_kbps: u32,
-    stop: Arc<AtomicBool>,
-    render: Option<JoinHandle<()>>,
 }
+
+/// La captura de pantalla: una sola sesión del portal para todas las fuentes
+/// de pantalla (en Wayland la pantalla concreta la elige el usuario).
+#[derive(Default)]
+struct Screen {
+    capture: Option<Arc<ScreenCapture>>,
+    /// Abriéndose (el diálogo del sistema puede estar esperando respuesta).
+    opening: bool,
+    /// El usuario canceló o el portal falló: no se vuelve a preguntar hasta
+    /// que cambie la escena.
+    failed: bool,
+}
+
+/// Sin preview pintado en este tiempo (ventana oculta) se deja de componer.
+const PREVIEW_IDLE: Duration = Duration::from_millis(1500);
 
 struct Inner {
     mixer: Arc<Mixer>,
@@ -104,6 +118,9 @@ struct Inner {
     output_workers: OutputWorkers,
     render_fps_x100: AtomicU32,
     frames_lagged: AtomicU64,
+    screen: Mutex<Screen>,
+    preview_seen_ns: AtomicU64,
+    running: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -126,9 +143,15 @@ impl Engine {
             output_workers: OutputWorkers::default(),
             render_fps_x100: AtomicU32::new(0),
             frames_lagged: AtomicU64::new(0),
+            screen: Mutex::default(),
+            preview_seen_ns: AtomicU64::new(0),
+            running: AtomicBool::new(true),
         };
-        log::info!("Motor de Linux (fase 2): colores en CPU, H.264 por GStreamer, sin audio");
-        (Self { inner: Arc::new(inner) }, rx)
+        log::info!("Motor de Linux (fase 3): colores y pantalla en CPU, H.264 por GStreamer, sin audio");
+        let engine = Self { inner: Arc::new(inner) };
+        engine.spawn_render();
+        engine.sync_screen();
+        (engine, rx)
     }
 
     pub fn mixer(&self) -> &Arc<Mixer> {
@@ -149,6 +172,52 @@ impl Engine {
 
     pub fn set_scene(&self, scene: &Scene) {
         *self.inner.scene.lock() = Arc::new(scene.clone());
+        self.inner.screen.lock().failed = false;
+        self.sync_screen();
+    }
+
+    /// Abre la captura de pantalla si la escena tiene una fuente de pantalla
+    /// visible, y la cierra si ya no. Abrirla puede esperar al diálogo del
+    /// sistema: se hace en otro hilo.
+    fn sync_screen(&self) {
+        let scene = self.inner.scene.lock().clone();
+        let wanted = scene.sources.iter().find(|s| {
+            s.visible && matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. })
+        });
+        let mut screen = self.inner.screen.lock();
+        let Some(source) = wanted else {
+            if screen.capture.take().is_some() {
+                log::info!("Ninguna fuente de pantalla a la vista: se cierra la captura");
+            }
+            return;
+        };
+        if screen.capture.is_some() || screen.opening || screen.failed {
+            return;
+        }
+        screen.opening = true;
+        let show_cursor = match source.kind {
+            SourceKind::Display { show_cursor, .. } => show_cursor,
+            _ => true,
+        };
+        let video = self.inner.video.lock().clone();
+        let inner = Arc::downgrade(&self.inner);
+        let spawned = std::thread::Builder::new().name("joelive-screen-open".into()).spawn(move || {
+            let result = ScreenCapture::start(show_cursor, video.width, video.height);
+            let Some(inner) = inner.upgrade() else { return };
+            let mut screen = inner.screen.lock();
+            screen.opening = false;
+            match result {
+                Ok(capture) => screen.capture = Some(Arc::new(capture)),
+                Err(e) => {
+                    log::warn!("Sin captura de pantalla: {e:#}");
+                    screen.failed = true;
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!("No se pudo abrir la captura de pantalla: {e}");
+            screen.opening = false;
+        }
     }
 
     pub fn set_scenes(&self, _scenes: &[Scene]) {}
@@ -172,7 +241,16 @@ impl Engine {
     }
 
     pub fn set_video(&self, video: &VideoSettings) {
-        *self.inner.video.lock() = video.clone();
+        let resized = {
+            let mut current = self.inner.video.lock();
+            let resized = (current.width, current.height) != (video.width, video.height);
+            *current = video.clone();
+            resized
+        };
+        // La captura llega ya al tamaño del lienzo: con otro tamaño se reabre.
+        if resized && self.inner.screen.lock().capture.take().is_some() {
+            self.sync_screen();
+        }
     }
 
     pub fn set_vertical(&self, _size: Option<(u32, u32)>) {}
@@ -189,10 +267,12 @@ impl Engine {
 
     pub fn check_audio_devices(&self) {}
 
-    /// Los colores siempre tienen imagen; el resto todavía no se captura.
+    /// Los colores siempre tienen imagen; la pantalla, cuando ya llegan fotogramas.
     pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
+        let screen_ok = self.inner.screen.lock().capture.as_ref().is_some_and(|c| c.frames.load(Ordering::Relaxed) > 0);
         let health = |kind: &SourceKind| match kind {
             SourceKind::Color { .. } => FrameHealth::Ok,
+            SourceKind::Display { .. } | SourceKind::Window { .. } if screen_ok => FrameHealth::Ok,
             _ => FrameHealth::Missing,
         };
         scene.sources.iter().map(|s| (s.id, health(&s.kind))).collect()
@@ -207,10 +287,12 @@ impl Engine {
 
     pub fn set_preview_size(&self, _canvas: Canvas, _width: u32, _height: u32) {}
 
-    pub fn preview_seen(&self) {}
+    pub fn preview_seen(&self) {
+        self.inner.preview_seen_ns.store(super::sys::now_ns().max(1), Ordering::Relaxed);
+    }
 
     pub fn preview_visible(&self) -> bool {
-        false
+        self.inner.preview_visible()
     }
 
     pub fn chat_rect(&self, _canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
@@ -295,10 +377,7 @@ impl Engine {
         }));
         *broadcaster.write() = Some(b);
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let render = self.spawn_render(encoder.clone(), stop.clone())?;
-        *self.inner.session.lock() =
-            Some(Session { started: Instant::now(), encoder, broadcaster, bitrate_kbps, stop, render: Some(render) });
+        *self.inner.session.lock() = Some(Session { started: Instant::now(), encoder, broadcaster, bitrate_kbps });
         let names: Vec<&str> = main.iter().map(|d| d.name.as_str()).collect();
         log::info!(
             "Emisión iniciada: {} · {}×{}@{} · {} kbps · sin audio",
@@ -307,23 +386,37 @@ impl Engine {
         Ok(())
     }
 
-    /// Hilo que compone el lienzo al ritmo de los fps y lo manda al codificador.
-    fn spawn_render(&self, encoder: Arc<VideoEncoder>, stop: Arc<AtomicBool>) -> Result<JoinHandle<()>> {
-        let inner = self.inner.clone();
-        let handle = std::thread::Builder::new().name("joelive-render".into()).spawn(move || {
-            let start = Instant::now();
+    /// Hilo que compone el lienzo al ritmo de los fps mientras se ve el
+    /// preview o se emite, y en directo lo manda al codificador.
+    fn spawn_render(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        let spawned = std::thread::Builder::new().name("joelive-render".into()).spawn(move || {
             let mut rendered = 0u32;
             let mut window = Instant::now();
-            while !stop.load(Ordering::Acquire) {
+            loop {
+                let Some(inner) = weak.upgrade() else { return };
+                if !inner.running.load(Ordering::Acquire) {
+                    return;
+                }
+                let session = inner.session.lock().as_ref().map(|s| (s.encoder.clone(), s.started));
+                if session.is_none() && !inner.preview_visible() {
+                    inner.render_fps_x100.store(0, Ordering::Relaxed);
+                    drop(inner);
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 let video = inner.video.lock().clone();
                 let fps = video.fps.max(1);
                 let (_, _, next) = super::sys::video_ticks(Instant::now(), fps);
                 let scene = inner.scene.lock().clone();
-                let frame = compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height);
-                let pts = start.elapsed().as_nanos() as u64;
-                *inner.preview.lock() = Some(PixelBuffer::new(video.width as usize, video.height as usize, frame.clone()));
+                let screen = inner.screen.lock().capture.as_ref().and_then(|c| c.latest());
+                let frame = compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen.as_ref());
+                if let Some((encoder, started)) = session {
+                    let pts = started.elapsed().as_nanos() as u64;
+                    encoder.push_bgra(frame.clone(), pts, 1_000_000_000 / u64::from(fps));
+                }
+                *inner.preview.lock() = Some(PixelBuffer::new(video.width as usize, video.height as usize, frame));
                 let _ = inner.preview_tx.try_send(());
-                encoder.push_bgra(frame, pts, 1_000_000_000 / u64::from(fps));
                 rendered += 1;
                 let elapsed = window.elapsed();
                 if elapsed >= Duration::from_secs(1) {
@@ -331,15 +424,20 @@ impl Engine {
                     inner.render_fps_x100.store((fps_now * 100.0) as u32, Ordering::Relaxed);
                     (rendered, window) = (0, Instant::now());
                 }
+                drop(inner);
                 match next.checked_duration_since(Instant::now()) {
                     Some(wait) => std::thread::sleep(wait),
                     None => {
-                        inner.frames_lagged.fetch_add(1, Ordering::Relaxed);
+                        if let Some(inner) = weak.upgrade() {
+                            inner.frames_lagged.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
-        })?;
-        Ok(handle)
+        });
+        if let Err(e) = spawned {
+            log::error!("No se pudo crear el hilo de composición: {e}");
+        }
     }
 
     pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
@@ -367,16 +465,11 @@ impl Engine {
     }
 
     pub fn stop_stream(&self) {
-        let Some(mut session) = self.inner.session.lock().take() else { return };
-        session.stop.store(true, Ordering::Release);
-        if let Some(render) = session.render.take() {
-            let _ = render.join();
-        }
+        let Some(session) = self.inner.session.lock().take() else { return };
         session.encoder.stop();
         if let Some(b) = session.broadcaster.write().take() {
             b.stop();
         }
-        self.inner.render_fps_x100.store(0, Ordering::Relaxed);
         log::info!("Emisión detenida tras {} s", session.started.elapsed().as_secs());
     }
 
@@ -438,6 +531,15 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.stop_stream();
+        self.inner.running.store(false, Ordering::Release);
+        self.inner.screen.lock().capture = None;
         self.inner.mixer.shutdown();
+    }
+}
+
+impl Inner {
+    fn preview_visible(&self) -> bool {
+        let seen = self.preview_seen_ns.load(Ordering::Relaxed);
+        seen != 0 && super::sys::now_ns().saturating_sub(seen) < PREVIEW_IDLE.as_nanos() as u64
     }
 }
