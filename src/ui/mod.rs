@@ -32,7 +32,8 @@ actions!(
     [
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
-        ToggleChatPanel, ChatZoomIn, ChatZoomOut
+        ToggleChatPanel, ChatZoomIn, ChatZoomOut, Sound1, Sound2, Sound3, Sound4, Sound5, Sound6, Sound7, Sound8, Sound9,
+        StopSounds
     ]
 );
 
@@ -194,7 +195,7 @@ macro_rules! lucide_icons {
 }
 
 const LUCIDE_EXTRA: &[(&str, &[u8])] =
-    lucide_icons!["external-link", "globe", "id-card", "panel-right", "redo-2", "refresh-cw", "search", "trash", "undo-2"];
+    lucide_icons!["external-link", "globe", "id-card", "keyboard", "panel-right", "redo-2", "refresh-cw", "search", "trash", "undo-2"];
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
@@ -300,6 +301,18 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(shortcut!("+"), ChatZoomIn, None),
         KeyBinding::new(shortcut!("="), ChatZoomIn, None),
         KeyBinding::new(shortcut!("-"), ChatZoomOut, None),
+        // Botonera: los mismos atajos que crea «Atajos del sistema» en GNOME, que
+        // además funcionan con la ventana en segundo plano.
+        KeyBinding::new(shortcut!("alt-1"), Sound1, None),
+        KeyBinding::new(shortcut!("alt-2"), Sound2, None),
+        KeyBinding::new(shortcut!("alt-3"), Sound3, None),
+        KeyBinding::new(shortcut!("alt-4"), Sound4, None),
+        KeyBinding::new(shortcut!("alt-5"), Sound5, None),
+        KeyBinding::new(shortcut!("alt-6"), Sound6, None),
+        KeyBinding::new(shortcut!("alt-7"), Sound7, None),
+        KeyBinding::new(shortcut!("alt-8"), Sound8, None),
+        KeyBinding::new(shortcut!("alt-9"), Sound9, None),
+        KeyBinding::new(shortcut!("alt-0"), StopSounds, None),
         KeyBinding::new("backspace", DeleteSelected, Some("Joelive")),
         KeyBinding::new("delete", DeleteSelected, Some("Joelive")),
         KeyBinding::new("left", NudgeLeft, Some("Joelive")),

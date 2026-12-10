@@ -19,6 +19,7 @@ use super::{
     ToggleStream, ToggleChatPanel, ChatZoomIn, ChatZoomOut, format_bytes, format_clock, steady,
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
+use super::{Sound1, Sound2, Sound3, Sound4, Sound5, Sound6, Sound7, Sound8, Sound9, StopSounds};
 use crate::config::{
     Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
     Rect, Scene, Source,
@@ -245,6 +246,30 @@ impl MainView {
                 }
             }),
         ];
+
+        // Órdenes de fuera (`joelive --sound N`, desde los atajos del sistema).
+        #[cfg(target_os = "linux")]
+        if !cfg!(test) {
+            let (tx, rx) = async_channel::unbounded();
+            match crate::remote::listen(&crate::remote::socket_path(), move |c| {
+                let _ = tx.send_blocking(c);
+            }) {
+                Ok(()) => cx
+                    .spawn(async move |this, cx| {
+                        while let Ok(command) = rx.recv().await {
+                            let done = this.update(cx, |this, _| match command {
+                                crate::remote::Command::Sound(n) => this.play_sound_number(n),
+                                crate::remote::Command::StopSounds => this.engine.stop_sounds(),
+                            });
+                            if done.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach(),
+                Err(e) => log::warn!("Sin órdenes externas: {e:#}"),
+            }
+        }
 
         // Estadísticas, dispositivos de audio y guardado (1 Hz). Los vúmetros van aparte (`meters`).
         cx.spawn(async move |this, cx| {
@@ -988,6 +1013,28 @@ impl MainView {
                 cx,
             );
         }
+    }
+
+    /// El sonido `n` de la botonera (desde 1), por atajo de teclado.
+    pub fn play_sound_number(&mut self, n: usize) {
+        let Some(sound) = n.checked_sub(1).and_then(|ix| self.config.soundboard.get(ix)) else { return };
+        if let Err(e) = self.engine.play_sound(&sound.path, sound.volume) {
+            log::warn!("No se pudo reproducir «{}»: {e:#}", sound.name);
+        }
+    }
+
+    /// Crea en GNOME los atajos Ctrl+Alt+1…9 / Ctrl+Alt+0 de la botonera.
+    #[cfg(target_os = "linux")]
+    pub fn install_sound_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let notification = match crate::remote::gnome::install(&crate::remote::gnome::executable()) {
+            Ok(()) => Notification::success(tr(
+                "Ctrl+Alt+1…9 tocan los 9 primeros sonidos y Ctrl+Alt+0 los para, aunque estés en otra app. Puedes cambiarlos en Configuración → Teclado.",
+                "Ctrl+Alt+1…9 play the first 9 sounds and Ctrl+Alt+0 stops them, even from another app. Change them in Settings → Keyboard.",
+            ))
+            .title(tr("Atajos creados", "Shortcuts created")),
+            Err(e) => Notification::error(format!("{e:#}")).title(tr("No se pudieron crear los atajos", "Couldn't create the shortcuts")),
+        };
+        window.push_notification(notification, cx);
     }
 
     pub fn set_sound_volume(&mut self, id: u64, volume: f32, cx: &mut Context<Self>) {
@@ -1903,6 +1950,16 @@ impl Render for Shell {
             .on_action(on(main, |m, _: &Scene7, _, cx| m.select_scene_index(6, cx)))
             .on_action(on(main, |m, _: &Scene8, _, cx| m.select_scene_index(7, cx)))
             .on_action(on(main, |m, _: &Scene9, _, cx| m.select_scene_index(8, cx)))
+            .on_action(on(main, |m, _: &Sound1, _, _| m.play_sound_number(1)))
+            .on_action(on(main, |m, _: &Sound2, _, _| m.play_sound_number(2)))
+            .on_action(on(main, |m, _: &Sound3, _, _| m.play_sound_number(3)))
+            .on_action(on(main, |m, _: &Sound4, _, _| m.play_sound_number(4)))
+            .on_action(on(main, |m, _: &Sound5, _, _| m.play_sound_number(5)))
+            .on_action(on(main, |m, _: &Sound6, _, _| m.play_sound_number(6)))
+            .on_action(on(main, |m, _: &Sound7, _, _| m.play_sound_number(7)))
+            .on_action(on(main, |m, _: &Sound8, _, _| m.play_sound_number(8)))
+            .on_action(on(main, |m, _: &Sound9, _, _| m.play_sound_number(9)))
+            .on_action(on(main, |m, _: &StopSounds, _, _| m.engine.stop_sounds()))
             .child(AnyView::from(self.top.clone()).cached(top_style))
             .child(
                 div()
@@ -3841,6 +3898,22 @@ impl Dock {
                     .disabled(m.config.soundboard.is_empty())
                     .on_click(on(main, |m, _: &ClickEvent, _, _| m.engine.stop_sounds())),
             )
+            .when(cfg!(target_os = "linux"), |row| {
+                row.child(
+                    tool(
+                        "sound-keys",
+                        lucide("keyboard"),
+                        tr(
+                            "Crear atajos del sistema: Ctrl+Alt+1…9 y Ctrl+Alt+0 (parar), también con Joelive en segundo plano",
+                            "Create system shortcuts: Ctrl+Alt+1…9 and Ctrl+Alt+0 (stop), also with Joelive in the background",
+                        ),
+                    )
+                    .on_click(on(main, |_m, _: &ClickEvent, _window, _cx| {
+                        #[cfg(target_os = "linux")]
+                        _m.install_sound_shortcuts(_window, _cx);
+                    })),
+                )
+            })
             .child(
                 tool("sound-add", IconName::Plus, tr("Añadir sonidos", "Add sounds"))
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| m.add_sounds(window, cx))),
@@ -3853,13 +3926,22 @@ impl Dock {
                 )),
             )
         } else {
-            let buttons = m.config.soundboard.iter().map(|sound| {
+            let buttons = m.config.soundboard.iter().enumerate().map(|(ix, sound)| {
                 let id = sound.id;
+                let tooltip = if ix < 9 {
+                    trf!(
+                        "Clic o Ctrl+Alt+{}: suena. Botón derecho: opciones",
+                        "Click or Ctrl+Alt+{}: play. Right-click: options",
+                        ix + 1
+                    )
+                } else {
+                    tr("Clic: suena. Botón derecho: opciones", "Click: play. Right-click: options").to_string()
+                };
                 Button::new(("sound", id))
                     .small()
                     .outline()
                     .label(sound.name.clone())
-                    .tooltip(tr("Clic: suena. Botón derecho: opciones", "Click: play. Right-click: options"))
+                    .tooltip(tooltip)
                     .on_click(on(main, move |m, _: &ClickEvent, window, cx| m.play_sound(id, window, cx)))
                     .context_menu({
                         let weak = main.downgrade();

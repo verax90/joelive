@@ -17,6 +17,8 @@ mod config;
 mod engine;
 mod logging;
 mod obs_import;
+#[cfg(target_os = "linux")]
+mod remote;
 mod selftest;
 mod twitch;
 mod youtube;
@@ -34,6 +36,11 @@ fn main() {
     // modo (`cargo run`, terminal), el proceso se reemplaza a sí mismo con ella
     // (`exec`, mismo PID): cambiar el entorno en marcha no es seguro, porque los
     // frameworks del sistema ya han creado hilos que podrían leerlo a la vez.
+    // `joelive --sound N`: sólo avisa a la Joelive abierta (atajos del sistema).
+    #[cfg(target_os = "linux")]
+    if let Some(command) = remote::Command::from_args(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(remote::cli(command));
+    }
     if cfg!(target_os = "macos") && std::env::var_os("Malloc").is_none() {
         relaunch_with_env("Malloc", "1");
     }
