@@ -449,16 +449,20 @@ pub enum TransitionKind {
     Fade,
     /// La escena saliente se funde a negro y la entrante aparece desde negro.
     FadeToBlack,
+    /// Las fuentes que están en las dos escenas (mismo nombre y tipo) se
+    /// deslizan a su sitio nuevo; las demás aparecen o se desvanecen.
+    Move,
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 3] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack];
+    pub const ALL: [TransitionKind; 4] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack, TransitionKind::Move];
 
     pub fn label(self) -> &'static str {
         match self {
             TransitionKind::Cut => tr("Corte", "Cut"),
             TransitionKind::Fade => tr("Fundido", "Fade"),
             TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
+            TransitionKind::Move => tr("Movimiento", "Move"),
         }
     }
 }
@@ -1634,6 +1638,52 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// El momento `t` (0..1, ya suavizado) de la transición «Movimiento» de
+    /// `from` a `self` en `canvas`. Las fuentes visibles en las dos (mismo
+    /// nombre y tipo) van de su sitio en `from` al de `self`; las que sólo
+    /// están en `from` se desvanecen debajo y las que sólo están en `self`
+    /// aparecen.
+    pub fn moved_from(&self, from: &Scene, t: f32, canvas: Canvas) -> Scene {
+        let t = t.clamp(0.0, 1.0);
+        let same = |a: &Source, b: &Source| a.name == b.name && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
+        let shown = |s: &Source| s.layout(canvas).visible;
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let mut sources = Vec::new();
+        // Lo que se va, debajo de todo.
+        for old in from.sources.iter().filter(|s| shown(s)) {
+            if !self.sources.iter().any(|new| shown(new) && same(old, new)) {
+                let mut old = old.clone();
+                old.opacity *= 1.0 - t;
+                sources.push(old);
+            }
+        }
+        let mut used = vec![false; from.sources.len()];
+        for new in &self.sources {
+            let mut source = new.clone();
+            let partner = shown(new)
+                .then(|| from.sources.iter().enumerate().find(|(i, old)| !used[*i] && shown(old) && same(old, new)))
+                .flatten();
+            match partner {
+                Some((i, old)) => {
+                    used[i] = true;
+                    let (a, b) = (old.layout(canvas), new.layout(canvas));
+                    let crop = Crop {
+                        left: mix(a.crop.left, b.crop.left),
+                        top: mix(a.crop.top, b.crop.top),
+                        right: mix(a.crop.right, b.crop.right),
+                        bottom: mix(a.crop.bottom, b.crop.bottom),
+                    };
+                    let layout = Layout { x: mix(a.x, b.x), y: mix(a.y, b.y), w: mix(a.w, b.w), h: mix(a.h, b.h), crop, visible: true };
+                    source.set_layout(canvas, layout);
+                    source.opacity = mix(old.opacity, new.opacity);
+                }
+                None => source.opacity *= t,
+            }
+            sources.push(source);
+        }
+        Scene { sources, ..self.clone() }
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self { id: new_id(), name: name.into(), sources: Vec::new() }
     }
@@ -2192,6 +2242,35 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn move_transition_slides_shared_sources_and_fades_the_rest() {
+        let square = |name: &str, x: f32, rgb: u32| {
+            let mut s = Source::new(name, SourceKind::Color { rgb }, (1920, 1080));
+            (s.x, s.y, s.w, s.h) = (x, 100.0, 200.0, 200.0);
+            s
+        };
+        let mut from = Scene::new("A");
+        from.sources = vec![square("cámara", 0.0, 1), square("solo en A", 500.0, 2)];
+        let mut to = Scene::new("B");
+        to.sources = vec![square("cámara", 1000.0, 1), square("solo en B", 700.0, 3)];
+        let mid = to.moved_from(&from, 0.5, Canvas::Main);
+        let find = |name: &str| mid.sources.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(find("cámara").x, 500.0, "a medio camino");
+        assert_eq!(find("cámara").opacity, 1.0);
+        assert_eq!(find("solo en A").opacity, 0.5, "se desvanece");
+        assert_eq!(find("solo en B").opacity, 0.5, "aparece");
+        assert_eq!(mid.sources[0].name, "solo en A", "lo que se va, debajo");
+        assert_eq!(mid.id, to.id, "es la escena entrante");
+        // Al acabar, la entrante tal cual.
+        let end = to.moved_from(&from, 1.0, Canvas::Main);
+        assert_eq!(end.sources.iter().filter(|s| s.opacity > 0.0).count(), 2);
+        assert_eq!(end.sources.iter().find(|s| s.name == "cámara").unwrap().x, 1000.0);
+        // Mismo nombre pero otro tipo: no se mueve, se funde.
+        to.sources[0].kind = SourceKind::Text { text: "x".into(), size: 40.0, rgb: 0 };
+        let mid = to.moved_from(&from, 0.5, Canvas::Main);
+        assert_eq!(mid.sources.iter().filter(|s| s.name == "cámara").count(), 2);
+    }
+
     #[test]
     fn five_saved_dock_columns_make_room_for_the_soundboard() {
         let mut config = Config::default();

@@ -94,6 +94,12 @@ enum TexKey {
 /// La transición en curso: escena saliente, progreso (0..1) y tipo.
 pub type Transition<'a> = Option<(&'a Scene, f32, TransitionKind)>;
 
+/// Curva de los movimientos: arranca y frena con suavidad.
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+}
+
 /// Curva suave de los fundidos (la de Midulive).
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -668,6 +674,10 @@ impl GpuCompositor {
         // Pase al lienzo aparte (sólo en el fundido cruzado) y pase al lienzo.
         let (incoming, quads): (Vec<(Quad, TexKey)>, Vec<(Quad, TexKey)>) = match transition {
             None => (Vec::new(), self.scene_quads(scene, canvas, width, height, frames)),
+            Some((from, t, TransitionKind::Move)) => {
+                let moved = scene.moved_from(from, ease_in_out(t), canvas);
+                (Vec::new(), self.scene_quads(&moved, canvas, width, height, frames))
+            }
             Some((from, t, TransitionKind::FadeToBlack)) => {
                 let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
                 let mut quads = self.scene_quads(shown, canvas, width, height, frames);
@@ -1254,5 +1264,25 @@ mod tests {
         span(&mut gpu, &scene);
         std::thread::sleep(THIRD_IN + std::time::Duration::from_millis(50));
         assert_eq!(span(&mut gpu, &scene), Some((left, right)), "de vuelta en su sitio");
+    }
+
+    #[test]
+    fn move_transition_slides_a_shared_source() {
+        let Ok(mut gpu) = GpuCompositor::new() else { return };
+        let (w, h) = (640u32, 360u32);
+        let scene = |x: f32| {
+            let mut scene = Scene::new("s");
+            let mut s = Source::new("cuadro", SourceKind::Color { rgb: 0xFF0000 }, (w, h));
+            (s.x, s.y, s.w, s.h) = (x, 130.0, 100.0, 100.0);
+            scene.sources.push(s);
+            scene
+        };
+        let (from, to) = (scene(0.0), scene(540.0));
+        let red_at = |out: &[u8], x: u32| out[((180 * w + x) * 4 + 2) as usize] > 200;
+        let mid = gpu.compose(&to, Some((&from, 0.5, TransitionKind::Move)), Canvas::Main, w, h, &Frames::default()).unwrap();
+        assert!(red_at(&mid, 320), "a mitad, en el centro");
+        assert!(!red_at(&mid, 50) && !red_at(&mid, 590), "ni en el principio ni en el final");
+        let start = gpu.compose(&to, Some((&from, 0.0, TransitionKind::Move)), Canvas::Main, w, h, &Frames::default()).unwrap();
+        assert!(red_at(&start, 50) && !red_at(&start, 590), "empieza donde estaba");
     }
 }
