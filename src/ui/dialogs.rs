@@ -1310,7 +1310,8 @@ impl SourceEditor {
                                         this.update_effects(|fx| fx.remove_background = on, cx);
                                     })),
                             )
-                            .child(
+                            // En Linux el recorte ya es ligero: no hay modo rápido.
+                            .when(!cfg!(target_os = "linux"), |row| row.child(
                                 Switch::new("fx-fast-cutout")
                                     .small()
                                     .label(tr("Recorte rápido", "Fast cutout"))
@@ -1320,14 +1321,19 @@ impl SourceEditor {
                                         let on = *on;
                                         this.update_effects(|fx| fx.fast_cutout = on, cx);
                                     })),
-                            ),
+                            )),
                     )
-                    .child(div().text_xs().text_color(muted).child(
+                    .child(div().text_xs().text_color(muted).child(if cfg!(target_os = "linux") {
+                        tr(
+                            "Un modelo de IA recorta a la persona en cada fotograma, en el propio ordenador. Funciona mejor con buena luz y un fondo que no se parezca a tu ropa.",
+                            "An AI model cuts out the person on every frame, on this computer. Works best with good light and a background unlike your clothes.",
+                        )
+                    } else {
                         tr(
                             "Vision recorta a la persona en el Neural Engine. El recorte rápido gasta la mitad de CPU con bordes algo peores.",
                             "Vision cuts out the person on the Neural Engine. Fast cutout uses half the CPU, with slightly rougher edges.",
-                        ),
-                    )),
+                        )
+                    })),
                 app,
             ));
         }

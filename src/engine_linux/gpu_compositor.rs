@@ -73,6 +73,8 @@ enum TexKey {
     White,
     Screen,
     Camera(String),
+    /// La cámara sin el fondo.
+    Cutout(String),
     Image(String),
     Text(String, u32, u32),
     /// La escena entrante de un fundido cruzado, pintada aparte.
@@ -588,6 +590,10 @@ impl GpuCompositor {
                     continue;
                 }
                 SourceKind::Display { .. } | SourceKind::Window { .. } if has_screen => TexKey::Screen,
+                // Sin el fondo en cuanto hay recorte (hasta entonces, la cámara tal cual).
+                SourceKind::Camera { device_id } if source.effects.remove_background && frames.cutouts.contains_key(device_id) => {
+                    TexKey::Cutout(device_id.clone())
+                }
                 SourceKind::Camera { device_id } if frames.cameras.contains_key(device_id) => TexKey::Camera(device_id.clone()),
                 SourceKind::Image { path } => {
                     self.ensure_image(path);
@@ -668,6 +674,9 @@ impl GpuCompositor {
         }
         for (id, frame) in &frames.cameras {
             self.update_frame(TexKey::Camera(id.clone()), frame);
+        }
+        for (id, frame) in &frames.cutouts {
+            self.update_frame(TexKey::Cutout(id.clone()), frame);
         }
         let full = [-1.0, 1.0, 1.0, -1.0];
         let whole = [0.0, 0.0, 1.0, 1.0];
@@ -1284,5 +1293,35 @@ mod tests {
         assert!(!red_at(&mid, 50) && !red_at(&mid, 590), "ni en el principio ni en el final");
         let start = gpu.compose(&to, Some((&from, 0.0, TransitionKind::Move)), Canvas::Main, w, h, &Frames::default()).unwrap();
         assert!(red_at(&start, 50) && !red_at(&start, 590), "empieza donde estaba");
+    }
+
+    /// Con «Quitar el fondo», la cámara se pinta recortada (lo transparente deja
+    /// ver lo de debajo); sin él, tal cual.
+    #[test]
+    fn camera_without_background_uses_the_cutout() {
+        let Ok(mut gpu) = GpuCompositor::new() else { return };
+        let (w, h) = (64u32, 36u32);
+        let solid = |bgra: [u8; 4]| super::super::capture::Frame {
+            width: 16,
+            height: 9,
+            bgra: std::sync::Arc::new(bgra.repeat(16 * 9)),
+        };
+        let mut scene = Scene::new("s");
+        scene.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x00FF00 }, (w, h)));
+        let mut camera = Source::new("cámara", SourceKind::Camera { device_id: "cam".into() }, (w, h));
+        (camera.x, camera.y, camera.w, camera.h) = (0.0, 0.0, w as f32, h as f32);
+        scene.sources.push(camera);
+        let mut frames = Frames::default();
+        frames.cameras.insert("cam".into(), solid([0, 0, 255, 255]));
+        frames.cutouts.insert("cam".into(), solid([0, 0, 0, 0]));
+        let green_at_center = |out: &[u8]| {
+            let at = ((18 * w + 32) * 4) as usize;
+            out[at + 1] > 200 && out[at + 2] < 50
+        };
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        assert!(!green_at_center(&out), "sin el efecto, la cámara tapa el fondo");
+        scene.sources[1].effects.remove_background = true;
+        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        assert!(green_at_center(&out), "con el efecto, se ve lo de debajo");
     }
 }

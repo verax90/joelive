@@ -967,7 +967,8 @@ impl Mask {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
-    /// Recorta a la persona con Vision (sin croma).
+    /// Recorta a la persona sin croma (Vision en macOS; en Linux, el modelo de
+    /// segmentación de `engine_linux::segment`).
     pub remove_background: bool,
     /// Recorte más ligero: la mitad de CPU a cambio de bordes algo peores.
     pub fast_cutout: bool,

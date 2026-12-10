@@ -176,6 +176,8 @@ pub struct Frames {
     pub screen: Option<Frame>,
     /// Por id de cámara (ruta del dispositivo; vacío = la primera).
     pub cameras: HashMap<String, Frame>,
+    /// Las mismas cámaras sin el fondo, si alguna fuente lo pide.
+    pub cutouts: HashMap<String, Frame>,
     /// El mensaje del chat que se pinta en las fuentes «Chat individual».
     pub chat: Option<ShownChat>,
     /// La alerta que se pinta en las fuentes «Alertas de Twitch».
@@ -337,6 +339,8 @@ struct Inner {
     frames_lagged: AtomicU64,
     screen: Mutex<Screen>,
     cameras: Mutex<HashMap<String, CameraSlot>>,
+    /// Recorte de la persona de las cámaras con «Quitar el fondo», por id.
+    cutouts: Mutex<HashMap<String, super::segment::Cutter>>,
     audio: Mutex<AudioSessions>,
     sounds: super::sounds::Sounds,
     /// Con qué se compone (lo actualiza el hilo de render).
@@ -378,6 +382,7 @@ impl Engine {
             frames_lagged: AtomicU64::new(0),
             screen: Mutex::default(),
             cameras: Mutex::default(),
+            cutouts: Mutex::default(),
             audio: Mutex::default(),
             renderer: Mutex::default(),
             preview_seen_ns: AtomicU64::new(0),
@@ -464,6 +469,36 @@ impl Engine {
                 _ => None,
             })
             .collect();
+        let cut: std::collections::HashSet<String> = std::iter::once(&scene)
+            .chain(from.as_ref())
+            .flat_map(|scene| scene.sources.iter())
+            .filter(|s| s.visible && s.effects.remove_background)
+            .filter_map(|s| match &s.kind {
+                SourceKind::Camera { device_id } => Some(device_id.clone()),
+                _ => None,
+            })
+            .collect();
+        {
+            let mut cutouts = self.inner.cutouts.lock();
+            cutouts.retain(|id, _| cut.contains(id));
+            for id in cut {
+                if cutouts.contains_key(&id) {
+                    continue;
+                }
+                let inner = Arc::downgrade(&self.inner);
+                let camera = id.clone();
+                let source = move || match inner.upgrade()?.cameras.lock().get(&camera)? {
+                    CameraSlot::Open(c) => c.latest(),
+                    _ => None,
+                };
+                match super::segment::Cutter::start("camera", source) {
+                    Ok(cutter) => {
+                        cutouts.insert(id, cutter);
+                    }
+                    Err(e) => log::error!("No se pudo quitar el fondo de {id:?}: {e:#}"),
+                }
+            }
+        }
         let mut cameras = self.inner.cameras.lock();
         cameras.retain(|id, _| {
             let keep = wanted.contains(id);
@@ -859,6 +894,7 @@ impl Engine {
                             _ => None,
                         })
                         .collect(),
+                    cutouts: inner.cutouts.lock().iter().filter_map(|(id, c)| Some((id.clone(), c.latest()?))).collect(),
                     chat: inner.chat.lock().shown(Instant::now()),
                     // Las de prueba del editor no salen en un directo ni en una
                     // grabación (en Linux el preview es el mismo lienzo).
