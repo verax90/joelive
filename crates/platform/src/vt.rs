@@ -40,21 +40,6 @@ thread_local! {
     static IN_CALLBACK: Cell<u32> = const { Cell::new(0) };
 }
 
-struct CallbackGuard;
-
-impl CallbackGuard {
-    fn enter() -> Self {
-        IN_CALLBACK.with(|n| n.set(n.get() + 1));
-        Self
-    }
-}
-
-impl Drop for CallbackGuard {
-    fn drop(&mut self) {
-        IN_CALLBACK.with(|n| n.set(n.get().saturating_sub(1)));
-    }
-}
-
 unsafe extern "C-unwind" fn output_callback(
     refcon: *mut c_void,
     source_refcon: *mut c_void,
@@ -67,12 +52,11 @@ unsafe extern "C-unwind" fn output_callback(
     }
     // SAFETY: `refcon` es el `Arc<Output>` de la sesión, vivo mientras haya
     // callbacks; se clona para que el cierre siga vivo aunque la sesión se
-    // suelte durante la llamada.
+    // suelte durante la llamada (y se suelta después de desmarcar el hilo).
     let output = unsafe { Arc::clone(&*(refcon as *const Arc<Output>)) };
     // SAFETY: VideoToolbox pasa una muestra válida durante la llamada (o nula).
     let sample = unsafe { sample.as_ref() }.filter(|_| status == 0).ok_or(status);
-    let _guard = CallbackGuard::enter();
-    crate::from_system(|| output(sample));
+    crate::deliver(&IN_CALLBACK, || output(sample));
 }
 
 impl CompressionSession {
@@ -92,31 +76,39 @@ impl CompressionSession {
         let source = source.map(|(w, h, format)| crate::cv::buffer_attributes(w, h, format));
         let output: Arc<Output> = Arc::new(on_output);
         let output = NonNull::from(Box::leak(Box::new(output)));
-        let mut session: *mut VTCompressionSession = std::ptr::null_mut();
-        // SAFETY: el callback recibe `output`, que vive hasta el Drop de la sesión
-        // (o se libera aquí si no se crea); la salida es una variable local.
-        let status = unsafe {
-            VTCompressionSession::create(
-                None,
-                width,
-                height,
-                codec,
-                encoder_spec,
-                source.as_ref().map(crate::cf::as_cfdict),
-                None,
-                Some(output_callback),
-                output.as_ptr().cast(),
-                NonNull::from(&mut session),
-            )
+        // SAFETY: Create deja la sesión con +1 (o nula). El callback recibe
+        // `output`, que vive hasta el Drop de la sesión (o se libera aquí si no
+        // se crea).
+        let (status, session) = unsafe {
+            crate::cf::create(|session| {
+                VTCompressionSession::create(
+                    None,
+                    width,
+                    height,
+                    codec,
+                    encoder_spec,
+                    source.as_ref().map(crate::cf::as_cfdict),
+                    None,
+                    Some(output_callback),
+                    output.as_ptr().cast(),
+                    session,
+                )
+            })
         };
-        let Some(session) = NonNull::new(session).filter(|_| status == 0) else {
-            // SAFETY: la sesión no se creó: nadie más referencia `output`.
-            drop(unsafe { Box::from_raw(output.as_ptr()) });
-            return Err(status);
-        };
-        // SAFETY: Create devuelve la sesión con +1.
-        let session = unsafe { CFRetained::from_raw(session) };
-        Ok(Self { session, output, invalidated: Arc::new(AtomicBool::new(false)) })
+        match session {
+            Some(session) if status == 0 => Ok(Self { session, output, invalidated: Arc::new(AtomicBool::new(false)) }),
+            session => {
+                // Una sesión que falló también se suelta, antes que el `output`
+                // al que podría llamar.
+                if let Some(session) = session {
+                    // SAFETY: sesión válida; tras invalidarla no hay callbacks.
+                    unsafe { session.invalidate() };
+                }
+                // SAFETY: no hay sesión que referencie `output`.
+                drop(unsafe { Box::from_raw(output.as_ptr()) });
+                Err(status)
+            }
+        }
     }
 
     /// Cambia una propiedad (`kVTCompressionPropertyKey_*`). Devuelve el estado.
@@ -127,13 +119,12 @@ impl CompressionSession {
 
     /// Lee una propiedad.
     pub fn get(&self, key: &CFString) -> Option<CFRetained<CFType>> {
-        let mut value: *const CFType = std::ptr::null();
-        // SAFETY: la salida es un puntero a CFTypeRef local.
-        let status = unsafe { VTSessionCopyProperty(&self.session, key, None, (&raw mut value).cast()) };
-        let value = NonNull::new(value.cast_mut())?;
-        // SAFETY: Copy devuelve el valor con +1.
-        let value = unsafe { CFRetained::from_raw(value) };
-        (status == 0).then_some(value)
+        // SAFETY: sesión y clave válidas; Copy deja en la salida (un CFTypeRef)
+        // el valor con +1 (o nulo).
+        let (status, value) = unsafe {
+            crate::cf::create::<CFType>(|value| VTSessionCopyProperty(&self.session, key, None, value.as_ptr().cast()))
+        };
+        value.filter(|_| status == 0)
     }
 
     pub fn prepare(&self) -> i32 {
@@ -211,12 +202,8 @@ impl Drop for CompressionSession {
             output: self.output,
             invalidated: self.invalidated.load(Ordering::Acquire),
         };
-        if IN_CALLBACK.with(Cell::get) == 0 {
-            teardown.run();
-        } else {
-            // Soltada desde un callback de VideoToolbox: drenar aquí esperaría a
-            // ese mismo callback. Se cierra en otro hilo cuando termine.
-            crate::process::spawn_detached("midulive-vt-teardown", move || teardown.run());
-        }
+        // Soltada desde un callback de VideoToolbox, drenar aquí esperaría a ese
+        // mismo callback: se cierra en otro hilo cuando termine.
+        crate::outside_callback(&IN_CALLBACK, "midulive-vt-teardown", move || teardown.run());
     }
 }

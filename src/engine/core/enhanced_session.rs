@@ -8,7 +8,6 @@ use super::{Engine, Governor, Hub, Session, ix};
 use crate::config::{Canvas, Config, Destination, EncoderKind, RateControl};
 use crate::engine::enhanced::{self, CanvasInfo, EnhancedState, Interleaver, Plan};
 use crate::engine::flv::{self, StreamInfo};
-use crate::engine::gpu::EncoderStatus;
 use crate::engine::output::{BroadcastOptions, Broadcaster, DestState};
 use crate::engine::video_encoder::{KeyframeClock, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::engine::{DestStats, Stats};
@@ -302,10 +301,7 @@ impl Engine {
             .with_context(|| {
                 trf!("No se pudo crear el codificador de {}×{}", "Could not create the {}×{} encoder", t.width, t.height)
             })?;
-            sizes[ix(t.canvas)] = Some(match t.canvas {
-                Canvas::Main => (config.video.width, config.video.height),
-                Canvas::Vertical => (config.vertical.width, config.vertical.height),
-            });
+            sizes[ix(t.canvas)] = Some(config.canvas_size(t.canvas));
             tracks.push(Track {
                 canvas: t.canvas,
                 encoder: Arc::new(encoder),
@@ -316,14 +312,7 @@ impl Engine {
                 divisor,
             });
         }
-        let mut vertical_changed = false;
-        if let Some(vsize) = sizes[ix(Canvas::Vertical)] {
-            let mut v = self.inner.vertical.lock();
-            if *v != Some(vsize) {
-                *v = Some(vsize);
-                vertical_changed = true;
-            }
-        }
+        let vertical_changed = sizes[ix(Canvas::Vertical)].is_some_and(|vsize| self.inner.set_vertical_size(Some(vsize)));
         let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
         let options = BroadcastOptions {
             // Sin `fourCcList`: cada paquete multipista lleva el FourCC de su códec.
@@ -409,26 +398,10 @@ impl Engine {
     pub(super) fn enhanced_stats(&self, session: Option<&Session>, stats: &mut Stats) {
         if let Some(e) = session.and_then(|s| s.enhanced.as_ref()) {
             for t in &e.tracks {
-                stats.frames_failed += t.encoder.frames_failed();
-                stats.encoders.push(EncoderStatus {
-                    canvas: t.canvas,
-                    kind: t.kind,
-                    hardware: t.encoder.hardware(),
-                    detail: Some(format!("Twitch {}×{}", t.width, t.height)),
-                });
+                stats.add_encoder(t.canvas, t.kind, &t.encoder, Some(format!("Twitch {}×{}", t.width, t.height)));
             }
             if let Some(b) = e.hub.broadcaster.read().as_ref() {
-                for status in b.statuses() {
-                    let kbps = status.kbps.load(Ordering::Relaxed);
-                    stats.total_kbps += kbps;
-                    stats.dests.push(DestStats {
-                        id: status.id,
-                        state: Some(status.state()),
-                        kbps,
-                        dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
-                        total_frames: status.total_frames.load(Ordering::Relaxed),
-                    });
-                }
+                stats.add_destinations(b);
             }
         }
         if let Some(id) = *self.inner.enhanced.pending.lock() {
@@ -661,6 +634,12 @@ pub(super) mod tests {
             keyint_sec: 1,
             divisor: 1,
         };
+        // Un Intel sin HEVC por hardware no lo ofrece a Twitch.
+        let (vertical, vertical_fourcc) = if crate::engine::video_encoder::hevc_available() {
+            (EncoderKind::HevcHardware, *b"hvc1")
+        } else {
+            (EncoderKind::H264Hardware, *b"avc1")
+        };
         let plan = Plan {
             server: format!("rtmp://127.0.0.1:{port}/app"),
             key: "live_test?clientConfigId=abc".into(),
@@ -668,7 +647,7 @@ pub(super) mod tests {
                 track(1920, 1080, EncoderKind::H264Hardware, 6000),
                 // A la mitad de fps: sus keyframes deben coincidir con los de las demás.
                 TrackPlan { divisor: 2, ..track(640, 360, EncoderKind::H264Hardware, 800) },
-                track(1080, 1920, EncoderKind::HevcHardware, 3000),
+                track(1080, 1920, vertical, 3000),
             ],
             warning: None,
         };
@@ -712,7 +691,7 @@ pub(super) mod tests {
                         let (track, header, keyframe, fourcc) = parse_video(&msg.payload);
                         let t = track as usize;
                         assert!(t < 3, "pista {t}");
-                        assert_eq!(&fourcc, if t == 2 { b"hvc1" } else { b"avc1" }, "códec de la pista {t}");
+                        assert_eq!(&fourcc, if t == 2 { &vertical_fourcc } else { b"avc1" }, "códec de la pista {t}");
                         if header {
                             seen_header[t] = true;
                             continue;
@@ -775,6 +754,9 @@ pub(super) mod tests {
                 let (track, header, key, _) = parse_video(&msg.payload);
                 if key && !header && Some(msg.timestamp) > keys[0] {
                     gops[track as usize].push(msg.timestamp);
+                    if gops.iter().all(|track| track.len() >= 2) {
+                        break;
+                    }
                 }
             }
         }
@@ -844,11 +826,11 @@ pub(super) mod tests {
         workers.wait();
     }
 
-    /// Si Twitch no da configuración, Twitch emite como cualquier otro destino.
-    #[test]
-    fn fallback_to_regular_stream() {
-        let config = stream_config();
-        let (engine, _preview) = Engine::new(&config);
+    /// Emisión en marcha con un Twitch con Enhanced Broadcasting a la que Twitch
+    /// no da configuración (`reason`): queda el respaldo, publicando en el
+    /// servidor de prueba que devuelve.
+    fn fallback_engine(config: &Config, reason: &str) -> (Engine, async_channel::Receiver<()>, mpsc::Receiver<Message>) {
+        let (engine, preview) = Engine::new(config);
         let (port, rx) = fake_server();
         let mut dest = Destination::new(Platform::Twitch);
         dest.server = format!("rtmp://127.0.0.1:{port}/app");
@@ -857,7 +839,15 @@ pub(super) mod tests {
         *engine.inner.stream_started.lock() = Some(Instant::now());
         *engine.inner.enhanced.pending.lock() = Some(dest.id);
         let generation = engine.inner.enhanced.generation.load(Ordering::Acquire);
-        engine.install_enhanced(&dest, &config, Err(anyhow::anyhow!("GPU no soportada")), generation);
+        engine.install_enhanced(&dest, config, Err(anyhow::anyhow!("{reason}")), generation);
+        (engine, preview, rx)
+    }
+
+    /// Si Twitch no da configuración, Twitch emite como cualquier otro destino.
+    #[test]
+    fn fallback_to_regular_stream() {
+        let config = stream_config();
+        let (engine, _preview, rx) = fallback_engine(&config, "GPU no soportada");
         assert_eq!(engine.stats().enhanced, Some(EnhancedState::Fallback("GPU no soportada".into())));
         let publish = rx.recv_timeout(Duration::from_secs(10)).expect("publish");
         assert_eq!(String::from_utf8(publish.payload).unwrap(), "live_plain");
@@ -871,16 +861,7 @@ pub(super) mod tests {
     fn fallback_caps_twitch_bitrate_with_its_own_encoder() {
         let mut config = stream_config();
         config.output.video_bitrate_kbps = 10_000;
-        let (engine, _preview) = Engine::new(&config);
-        let (port, rx) = fake_server();
-        let mut dest = Destination::new(Platform::Twitch);
-        dest.server = format!("rtmp://127.0.0.1:{port}/app");
-        dest.key = "live_plain".into();
-        dest.enhanced = true;
-        *engine.inner.stream_started.lock() = Some(Instant::now());
-        *engine.inner.enhanced.pending.lock() = Some(dest.id);
-        let generation = engine.inner.enhanced.generation.load(Ordering::Acquire);
-        engine.install_enhanced(&dest, &config, Err(anyhow::anyhow!("no disponible")), generation);
+        let (engine, _preview, rx) = fallback_engine(&config, "no disponible");
         {
             let guard = engine.inner.session.lock();
             let session = guard.as_ref().unwrap();
@@ -907,16 +888,7 @@ pub(super) mod tests {
         let canvas = (config.video.width, config.video.height);
         let alerts = crate::config::Source::new("Alertas", crate::config::SourceKind::TwitchAlerts(Default::default()), canvas);
         config.scenes[0].sources.push(alerts);
-        let (engine, _preview) = Engine::new(&config);
-        let (port, rx) = fake_server();
-        let mut dest = Destination::new(Platform::Twitch);
-        dest.server = format!("rtmp://127.0.0.1:{port}/app");
-        dest.key = "live_plain".into();
-        dest.enhanced = true;
-        *engine.inner.stream_started.lock() = Some(Instant::now());
-        *engine.inner.enhanced.pending.lock() = Some(dest.id);
-        let generation = engine.inner.enhanced.generation.load(Ordering::Acquire);
-        engine.install_enhanced(&dest, &config, Err(anyhow::anyhow!("no disponible")), generation);
+        let (engine, _preview, rx) = fallback_engine(&config, "no disponible");
         {
             let guard = engine.inner.session.lock();
             let session = guard.as_ref().unwrap();

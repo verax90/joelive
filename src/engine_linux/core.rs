@@ -10,6 +10,7 @@
 //! de Midulive) a través de un `Hub`. Todavía sin lienzo vertical ni Enhanced
 //! Broadcasting.
 
+use super::video::VideoPlayer;
 use super::audio::Mixer;
 use super::camera::CameraCapture;
 use super::capture::{Frame, ScreenCapture};
@@ -176,6 +177,8 @@ pub struct Frames {
     pub screen: Option<Frame>,
     /// Por id de cámara (ruta del dispositivo; vacío = la primera).
     pub cameras: HashMap<String, Frame>,
+    /// Vídeos, por id de fuente.
+    pub videos: HashMap<u64, Frame>,
     /// Las mismas cámaras sin el fondo, si alguna fuente lo pide.
     pub cutouts: HashMap<String, Frame>,
     /// El mensaje del chat que se pinta en las fuentes «Chat individual».
@@ -339,6 +342,8 @@ struct Inner {
     frames_lagged: AtomicU64,
     screen: Mutex<Screen>,
     cameras: Mutex<HashMap<String, CameraSlot>>,
+    /// Vídeos de la escena, por id de fuente. `None`: no se pudo abrir (con su ruta).
+    videos: Mutex<HashMap<u64, (String, Option<VideoPlayer>)>>,
     /// Recorte de la persona de las cámaras con «Quitar el fondo», por id.
     cutouts: Mutex<HashMap<String, super::segment::Cutter>>,
     audio: Mutex<AudioSessions>,
@@ -382,13 +387,14 @@ impl Engine {
             frames_lagged: AtomicU64::new(0),
             screen: Mutex::default(),
             cameras: Mutex::default(),
+            videos: Mutex::default(),
             cutouts: Mutex::default(),
             audio: Mutex::default(),
             renderer: Mutex::default(),
             preview_seen_ns: AtomicU64::new(0),
             running: AtomicBool::new(true),
         };
-        log::info!("Motor de Linux (fase 5): colores y pantalla en CPU, H.264 y AAC por GStreamer");
+        log::info!("Motor de Linux: H.264 y AAC por GStreamer");
         let engine = Self { inner: Arc::new(inner) };
         engine.spawn_render();
         engine.sync_screen();
@@ -403,6 +409,14 @@ impl Engine {
     pub fn set_chat_messages(&self, messages: Vec<crate::config::ChatMessage>) {
         *self.inner.chat_messages.lock() = Arc::new(messages);
     }
+
+    /// ¿Se ve alguna fuente «Chat» en la escena?
+    pub fn wants_chat_feed(&self) -> bool {
+        self.inner.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::ChatFeed(_)))
+    }
+
+    /// Sólo en macOS: aquí el portal captura lo que se ve.
+    pub fn set_hide_notifications(&self, _on: bool) {}
 
     pub fn chat_messages(&self) -> Arc<Vec<crate::config::ChatMessage>> {
         self.inner.chat_messages.lock().clone()
@@ -453,6 +467,34 @@ impl Engine {
         self.sync_screen();
         self.inner.cameras.lock().retain(|_, slot| !matches!(slot, CameraSlot::Failed));
         self.sync_cameras();
+        self.sync_videos();
+    }
+
+    /// Reproduce los vídeos que se ven (en la escena o en la que sale de una
+    /// transición) y para los demás.
+    fn sync_videos(&self) {
+        let scene = self.inner.scene.lock().clone();
+        let from = self.inner.active_transition.lock().as_ref().map(|t| t.from.clone());
+        let mut wanted: HashMap<u64, (String, bool, bool)> = HashMap::new();
+        for source in from.iter().chain([&scene]).flat_map(|scene| &scene.sources).filter(|s| s.visible) {
+            if let SourceKind::Video { path, looping, muted } = &source.kind {
+                wanted.insert(source.id, (path.clone(), *looping, *muted));
+            }
+        }
+        let mut videos = self.inner.videos.lock();
+        videos.retain(|id, (path, _)| wanted.get(id).is_some_and(|(p, ..)| p == path));
+        for (id, (path, looping, muted)) in wanted {
+            match videos.get(&id) {
+                Some((_, Some(player))) => player.set_options(looping, muted),
+                Some((_, None)) => {}
+                None => {
+                    let player = VideoPlayer::start(&path, looping, muted, &self.inner.mixer)
+                        .inspect_err(|e| log::warn!("Sin vídeo: {e:#}"))
+                        .ok();
+                    videos.insert(id, (path, player));
+                }
+            }
+        }
     }
 
     /// Abre las cámaras que se ven (en la escena o en la que sale de una
@@ -670,7 +712,12 @@ impl Engine {
     pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
         let screen_ok = self.inner.screen.lock().capture.as_ref().is_some_and(|c| c.frames.load(Ordering::Relaxed) > 0);
         let cameras = self.inner.cameras.lock();
-        let health = |kind: &SourceKind| match kind {
+        let videos = self.inner.videos.lock();
+        let health = |id: u64, kind: &SourceKind| match kind {
+            SourceKind::Video { .. } => match videos.get(&id) {
+                Some((_, Some(player))) if player.frames.load(Ordering::Relaxed) > 0 => FrameHealth::Ok,
+                _ => FrameHealth::Missing,
+            },
             SourceKind::Color { .. } => FrameHealth::Ok,
             SourceKind::Display { .. } | SourceKind::Window { .. } if screen_ok => FrameHealth::Ok,
             SourceKind::Camera { device_id } => match cameras.get(device_id) {
@@ -679,7 +726,7 @@ impl Engine {
             },
             _ => FrameHealth::Missing,
         };
-        scene.sources.iter().map(|s| (s.id, health(&s.kind))).collect()
+        scene.sources.iter().map(|s| (s.id, health(s.id, &s.kind))).collect()
     }
 
     pub fn preview_frame(&self, canvas: Canvas) -> Option<PixelBuffer> {
@@ -865,6 +912,7 @@ impl Engine {
             let mut gpu: Option<GpuCompositor> = None;
             let mut gpu_tried = false;
             let mut gpu_errors = 0u32;
+            let mut was_moving = false;
             let mut rendered = 0u32;
             let mut window = Instant::now();
             loop {
@@ -894,6 +942,7 @@ impl Engine {
                             _ => None,
                         })
                         .collect(),
+                    videos: inner.videos.lock().iter().filter_map(|(id, (_, v))| Some((*id, v.as_ref()?.latest()?))).collect(),
                     cutouts: inner.cutouts.lock().iter().filter_map(|(id, c)| Some((id.clone(), c.latest()?))).collect(),
                     chat: inner.chat.lock().shown(Instant::now()),
                     // Las de prueba del editor no salen en un directo ni en una
@@ -921,6 +970,13 @@ impl Engine {
                     }
                 }
                 let transition = inner.transition_progress();
+                // Al acabar una transición se cierra lo que sólo usaba la escena anterior.
+                if was_moving && transition.is_none() {
+                    let engine = Engine { inner: inner.clone() };
+                    engine.sync_cameras();
+                    engine.sync_videos();
+                }
+                was_moving = transition.is_some();
                 let from = transition.as_ref().map(|(from, t, kind)| (&**from, *t, *kind));
                 let composed =
                     gpu.as_mut().map(|g| g.compose(&scene, from, Canvas::Main, video.width, video.height, &frames));
@@ -1124,6 +1180,7 @@ impl Engine {
         self.inner.running.store(false, Ordering::Release);
         self.inner.screen.lock().capture = None;
         self.inner.cameras.lock().clear();
+        self.inner.videos.lock().clear();
         *self.inner.audio.lock() = AudioSessions::default();
         self.inner.mixer.shutdown();
     }

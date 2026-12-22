@@ -10,3 +10,10 @@ pub fn active_displays() -> Vec<u32> {
 pub fn display_uuid(_id: u32) -> String {
     String::new()
 }
+
+/// GPU que se declara a Twitch (mismos campos que `metal::Gpu` en macOS).
+pub struct Gpu {
+    pub name: String,
+    pub unified_memory: bool,
+    pub memory: u64,
+}

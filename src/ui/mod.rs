@@ -1,6 +1,7 @@
 //! Interfaz GPUI: arranque de la app, tema, recursos y utilidades compartidas.
 
 mod about;
+mod accounts;
 mod clipboard;
 mod dialogs;
 mod gpu;
@@ -15,17 +16,24 @@ mod settings;
 mod chat;
 mod live_panel;
 mod twitch;
+mod update;
 mod youtube;
 #[cfg(test)]
 mod mouse_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod ui_tests;
 
 use crate::config::{Config, Platform};
 use crate::i18n::tr;
-use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use std::borrow::Cow;
+use std::path::PathBuf;
+use std::rc::Rc;
 
 actions!(
     midulive,
@@ -33,7 +41,7 @@ actions!(
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
         ToggleChatPanel, ChatZoomIn, ChatZoomOut, Sound1, Sound2, Sound3, Sound4, Sound5, Sound6, Sound7, Sound8, Sound9,
-        StopSounds
+        StopSounds, CheckForUpdates
     ]
 );
 
@@ -144,10 +152,17 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("midulive/platforms/instagram.svg", include_bytes!("../../resources/platforms/instagram.svg")),
     ("midulive/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
     ("midulive/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
+    ("midulive/platforms/facebook.svg", include_bytes!("../../resources/platforms/facebook.svg")),
+    ("midulive/platforms/linkedin.svg", include_bytes!("../../resources/platforms/linkedin.svg")),
 ];
 
 /// Morado de Twitch.
 pub const TWITCH_PURPLE: u32 = 0x9146FF;
+
+/// Icono de Lucide incluido en la app (`icons/<name>.svg`).
+pub fn lucide(name: &'static str) -> Icon {
+    Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
+}
 
 /// Logo de Twitch de un solo color (el del texto), como los demás iconos: el
 /// contorno con los ojos (el logo a color, como máscara, sale macizo).
@@ -168,6 +183,8 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
         Platform::Instagram => "midulive/platforms/instagram.svg",
         Platform::TikTok => "midulive/platforms/tiktok.svg",
         Platform::X => "midulive/platforms/x.svg",
+        Platform::Facebook => "midulive/platforms/facebook.svg",
+        Platform::LinkedIn => "midulive/platforms/linkedin.svg",
         Platform::Custom => {
             return div()
                 .flex()
@@ -334,6 +351,7 @@ pub fn set_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("Joelive").items([
             MenuItem::action(tr("Acerca de Joelive", "About Joelive"), ShowAbout),
+            MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),
@@ -440,6 +458,48 @@ pub fn steady(text: impl Into<SharedString>, template: &'static str) -> Div {
         .child(text.into())
 }
 
+/// Desplegable para elegir un valor de `options` (texto, valor), con `current`
+/// marcado. Deshabilitado no abre menú.
+pub fn dropdown<T: Clone + PartialEq + 'static>(
+    id: impl Into<ElementId>,
+    options: Vec<(SharedString, T)>,
+    current: T,
+    disabled: bool,
+    on_pick: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = options.iter().find(|(_, v)| *v == current).map(|(l, _)| l.clone()).unwrap_or_else(|| "—".into());
+    let button = Button::new(id).outline().small().label(label).dropdown_caret(true);
+    if disabled {
+        return button.disabled(true).into_any_element();
+    }
+    // El menú se rehace cada vez que se abre: sus opciones comparten el callback.
+    let on_pick = Rc::new(on_pick);
+    button
+        .dropdown_menu(move |mut menu, _, _| {
+            for (label, value) in options.iter().cloned() {
+                let on_pick = on_pick.clone();
+                let checked = value == current;
+                menu = menu.item(
+                    PopupMenuItem::new(label).checked(checked).on_click(move |_, window, cx| on_pick(value.clone(), window, cx)),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+/// Pide un archivo (o, con `directory`, una carpeta) con el diálogo de macOS.
+/// `None` si se cancela.
+pub fn pick_path(cx: &App, directory: bool, prompt: &'static str) -> impl Future<Output = Option<PathBuf>> + use<> {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: !directory,
+        directories: directory,
+        multiple: false,
+        prompt: Some(prompt.into()),
+    });
+    async move { paths.await.ok()?.ok()??.into_iter().next() }
+}
+
 /// "01:02:03"
 pub fn format_clock(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
@@ -451,19 +511,7 @@ pub fn format_bytes(bytes: u64) -> String {
     if b >= 1024.0 * MB { format!("{:.2} GB", b / (1024.0 * MB)) } else { format!("{:.1} MB", b / MB) }
 }
 
-/// Acepta "#RRGGBB", "RRGGBB" o "#RGB".
-pub fn parse_hex_color(text: &str) -> Option<u32> {
-    let hex = text.trim().trim_start_matches('#');
-    match hex.len() {
-        6 => u32::from_str_radix(hex, 16).ok(),
-        3 => {
-            let v = u32::from_str_radix(hex, 16).ok()?;
-            let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
-            Some((r * 17) << 16 | (g * 17) << 8 | (b * 17))
-        }
-        _ => None,
-    }
-}
+pub use crate::config::parse_hex_color;
 
 #[cfg(test)]
 mod tests {
@@ -474,15 +522,6 @@ mod tests {
         assert_eq!(format_clock(3723), "01:02:03");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
-    }
-
-    #[core::prelude::v1::test]
-    fn hex_colors() {
-        assert_eq!(parse_hex_color("#FF8800"), Some(0xFF8800));
-        assert_eq!(parse_hex_color("abc"), Some(0xAABBCC));
-        assert_eq!(parse_hex_color(" #0f0 "), Some(0x00FF00));
-        assert_eq!(parse_hex_color("#12345"), None);
-        assert_eq!(parse_hex_color("zzzzzz"), None);
     }
 }
 

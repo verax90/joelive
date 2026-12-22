@@ -8,6 +8,8 @@
 
 macOS asks for camera, microphone and screen recording permission the first time each one is used.
 
+At 50 or 60 fps, **Eco preview** limits the preview to 30 fps while streaming and recording at the configured rate. Click the fps indicator in the status bar to turn it off for a full-rate preview.
+
 ## Shortcuts
 
 | Keys | Action |
@@ -31,8 +33,14 @@ macOS asks for camera, microphone and screen recording permission the first time
 | Instagram | instagram.com → Create → Live video | Vertical. Audio is sent at 44.1 kHz, as Instagram requires |
 | TikTok | LIVE Studio / LIVE Producer | Needs RTMP access on your account; paste the server URL too |
 | X | Media Studio → Producer → Sources | Requires Premium |
+| Facebook | [Live Producer](https://www.facebook.com/live/producer) → Streaming software | Up to 9000 kbps |
+| LinkedIn | [Events Admin](https://www.linkedin.com/events-admin/?ownerType=member) → your event → Media Studio → Get key | Needs LinkedIn Live access. Paste the ingest URL too: both change with each event. 16:9 only, up to 1080p, 30 fps and 6000 kbps |
 
 The **Destinations** switches work mid-stream: turning one on joins it right away, turning one off asks first and the rest keep streaming. A destination that drops retries after 1, 2, 4 and 8 s, then every 10 s.
+
+All the destinations on a canvas share one encode (except Twitch with Enhanced Broadcasting, which has its own), so its bitrate drops to the lowest limit among the ones turned on: with LinkedIn on, the whole horizontal canvas goes out at 6000 kbps at most.
+
+**LinkedIn** shows a private preview when Midulive's signal arrives; nobody sees you until you click **Go live** in Media Studio. To finish, click **End live** there first, then stop streaming in Midulive.
 
 ## Vertical canvas
 
@@ -61,7 +69,8 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 - **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen).
 - **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
-- **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured.
+- **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured. Enable **Reduce FPS when idle** for mostly static pages. Leave it off for time-sensitive alerts, since lower sampling rates can delay or miss brief changes.
+- **Screen captures leave out macOS notifications** (banners and Notification Center), so a private message never shows up on stream or in a recording. You still see them. Turn it off in Settings → General.
 
 ## Recording
 

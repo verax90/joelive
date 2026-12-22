@@ -10,7 +10,28 @@ use platform::consts::NSFontDescriptorSystemDesignMonospaced;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// La alerta que se ve y su animación (la misma que la del mensaje destacado).
+const ALERT_ENTRANCE: std::time::Duration = std::time::Duration::from_millis(700);
+const ALERT_EXIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+impl ChatPose {
+    fn alert_entrance(elapsed: std::time::Duration) -> Self {
+        const STIFFNESS: f32 = 8.0;
+        let t = elapsed.as_secs_f32() / ALERT_ENTRANCE.as_secs_f32();
+        if t >= 1.0 {
+            return Self::RESTED;
+        }
+        let spring = |t: f32| (1.0 + STIFFNESS * t) * (-STIFFNESS * t).exp();
+        Self { drop: (spring(t) - spring(1.0)) / (1.0 - spring(1.0)), opacity: super::super::core::ease(t * 3.0) }
+    }
+
+    /// Baja y se desvanece desde donde estuviera; `None` cuando ya se ha ido.
+    fn leaving(self, elapsed: std::time::Duration) -> Option<Self> {
+        let t = elapsed.as_secs_f32() / ALERT_EXIT.as_secs_f32();
+        (t < 1.0).then(|| Self { drop: self.drop + (1.0 - self.drop) * t * t, opacity: self.opacity * (1.0 - super::super::core::ease(t)) })
+    }
+}
+
+/// La alerta que se ve y su animación.
 #[derive(Default)]
 pub(super) struct Shown {
     current: Option<Arc<TwitchAlert>>,
@@ -24,7 +45,7 @@ pub(super) struct Shown {
 
 impl Shown {
     fn entrance(&self, clock: Instant) -> ChatPose {
-        self.since.map_or(ChatPose::RESTED, |since| ChatPose::entering(clock.saturating_duration_since(since)))
+        self.since.map_or(ChatPose::RESTED, |since| ChatPose::alert_entrance(clock.saturating_duration_since(since)))
     }
 
     /// La que toca pintar y dónde: la que se va o, en cuanto deja el sitio, la actual.
@@ -39,8 +60,8 @@ impl Shown {
 
     pub(super) fn animating(&self, clock: Instant) -> bool {
         match &self.current {
-            Some(_) => self.since.is_some_and(|since| clock < since + CHAT_ENTRANCE),
-            None => self.leaving.as_ref().is_some_and(|(_, since, _)| clock < *since + CHAT_EXIT),
+            Some(_) => self.since.is_some_and(|since| clock < since + ALERT_ENTRANCE),
+            None => self.leaving.as_ref().is_some_and(|(_, since, _)| clock < *since + ALERT_EXIT),
         }
     }
 
@@ -55,7 +76,7 @@ impl Shown {
             if let Some(old) = self.current.take().filter(|_| pose.opacity > 0.0) {
                 self.leaving = Some((old, clock, pose));
             }
-            let free = self.leaving.as_ref().map_or(clock, |(_, since, _)| clock.max(*since + CHAT_EXIT));
+            let free = self.leaving.as_ref().map_or(clock, |(_, since, _)| clock.max(*since + ALERT_EXIT));
             self.since = alert.is_some().then_some(free);
             self.settling = true;
         }
@@ -83,9 +104,22 @@ impl Compositor {
         (!layers.is_empty()).then_some(TwitchLayers { layers, preview_only })
     }
 
+    pub fn recycle_alert_layers(&mut self, mut layers: Vec<Layer>) {
+        layers.clear();
+        self.twitch_layers = layers;
+    }
+
+    /// Sólo para un programa que alimenta exclusivamente a Twitch. Las
+    /// pruebas se siguen dibujando en una copia privada para el preview.
+    pub fn append_live_alert(&mut self, layers: &mut Vec<Layer>) {
+        if !self.twitch_preview_only {
+            layers.append(&mut self.twitch_layers);
+        }
+    }
+
     /// Hay una alerta que pintar (o que se está yendo).
-    pub fn shows_twitch_alert(&self) -> bool {
-        self.alert.shown(self.clock).is_some()
+    pub fn needs_alert_variant(&self, twitch_only: bool) -> bool {
+        self.alert.shown(self.clock).is_some_and(|(alert, _)| !twitch_only || alert.test)
     }
 
     pub(super) fn compose_twitch_alerts(&mut self, source: &Source, style: &TwitchAlertStyle) {
@@ -119,32 +153,8 @@ impl Compositor {
         let y = source.y + (source.h - h) / 2.0 + pose.drop * (h * 0.4).clamp(16.0, 64.0);
         let opacity = source.opacity * pose.opacity;
         let size = style.size.clamp(8.0, 400.0) * fit;
-        let radius = (size as f64 * CHAT_RADIUS) as f32;
-        let blur = (size * 0.6).clamp(6.0, 48.0);
-        self.twitch_layers.push(Layer {
-            content: LayerContent::Color(0),
-            x: x - blur * 1.5,
-            y: y - blur * 1.5 + blur * 0.45,
-            w: w + blur * 3.0,
-            h: h + blur * 3.0,
-            opacity: opacity * style.bg_opacity.clamp(0.0, 1.0),
-            region: FULL_REGION,
-            fx: LayerFx {
-                shape: Some(Shape { w, h, radius, border: 0.0, border_rgb: 0 }),
-                shadow: Some((blur, 0.45)),
-                ..LayerFx::default()
-            },
-        });
-        self.twitch_layers.push(Layer {
-            content: LayerContent::Frame(LayerFrame::Raster(frame)),
-            x,
-            y,
-            w,
-            h,
-            opacity,
-            region: FULL_REGION,
-            fx: LayerFx::default(),
-        });
+        let shadow_opacity = opacity * style.bg_opacity.clamp(0.0, 1.0);
+        push_card(&mut self.twitch_layers, frame, (x, y, w, h), size, opacity, shadow_opacity);
         self.twitch_preview_only |= alert.test;
     }
 }
@@ -277,13 +287,20 @@ mod tests {
             variant.extend(twitch.layers);
             assert!(comp.render(&variant, Target::Program).is_some());
 
+            let mut exclusive = comp.compose(&scene, |_| None);
+            assert!(!comp.needs_alert_variant(true));
+            comp.append_live_alert(&mut exclusive);
+            assert_eq!(exclusive.len(), 3);
+            assert!(comp.take_twitch_layers().is_none());
+            assert!(comp.render(&exclusive, Target::Program).is_some());
+
             // Al quitarla sale animada y después ya no se pinta.
             comp.set_twitch_alert(None);
-            assert!(comp.shows_twitch_alert());
+            assert!(comp.needs_alert_variant(false));
             comp.set_clock(start + Duration::from_secs(3));
             comp.compose(&scene, |_| None);
             assert!(comp.take_twitch_layers().is_none());
-            assert!(!comp.shows_twitch_alert());
+            assert!(!comp.needs_alert_variant(false));
         });
     }
 
@@ -304,7 +321,10 @@ mod tests {
 
             comp.set_twitch_alert(Some(Arc::new(TwitchAlert { test: true, ..(*alert(2)).clone() })));
             comp.set_clock(start + Duration::from_secs(2));
-            comp.compose(&scene, |_| None);
+            let mut exclusive = comp.compose(&scene, |_| None);
+            assert!(comp.needs_alert_variant(true));
+            comp.append_live_alert(&mut exclusive);
+            assert_eq!(exclusive.len(), 1, "la prueba no entra ni en el programa exclusivo");
             assert!(comp.take_twitch_layers().expect("la prueba sí se ve").preview_only);
         });
     }

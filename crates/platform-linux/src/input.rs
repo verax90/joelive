@@ -19,3 +19,8 @@ impl MouseButtonHook {
 pub fn has_permission() -> bool {
     true
 }
+
+/// En macOS, el panel de Accesibilidad; en Linux no hay permiso que pedir.
+pub const PERMISSION_SETTINGS_URL: &str = "";
+
+pub fn request_permission() {}

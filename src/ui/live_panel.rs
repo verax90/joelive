@@ -3,7 +3,8 @@
 
 use super::chat::{self, Chat};
 use super::main_view::MainView;
-use super::twitch::{Twitch, languages, lucide};
+use super::lucide;
+use super::twitch::{Twitch, languages};
 use super::youtube::YouTube;
 use super::{AppIcon, palette};
 use crate::config::Platform;
@@ -709,30 +710,19 @@ impl LivePanel {
         let label = |text: &'static str| div().text_xs().font_semibold().text_color(muted).child(text);
         let title_len = self.title.read(cx).value().chars().count();
 
-        let mut languages: Vec<(String, String)> =
-            languages().iter().map(|(code, name)| (code.to_string(), name.to_string())).collect();
-        if !languages.iter().any(|(code, _)| *code == self.language) {
-            languages.push((self.language.clone(), self.language.to_uppercase()));
+        let mut languages: Vec<(SharedString, String)> =
+            languages().iter().map(|(code, name)| ((*name).into(), code.to_string())).collect();
+        if !languages.iter().any(|(_, code)| *code == self.language) {
+            languages.push((self.language.to_uppercase().into(), self.language.clone()));
         }
-        let current = languages.iter().find(|(code, _)| *code == self.language).map(|(_, n)| n.clone()).unwrap_or_default();
         let weak = cx.entity().downgrade();
-        let selected = self.language.clone();
-        let language = Button::new("twitch-language").outline().small().label(current).dropdown_caret(true).dropdown_menu(
-            move |mut menu, _, _| {
-                for (code, name) in languages.iter().cloned() {
-                    let weak = weak.clone();
-                    let checked = code == selected;
-                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.language = code.clone();
-                            cx.notify();
-                        })
-                        .ok();
-                    }));
-                }
-                menu
-            },
-        );
+        let language = super::dropdown("twitch-language", languages, self.language.clone(), false, move |code, _, cx| {
+            weak.update(cx, |this, cx| {
+                this.language = code;
+                cx.notify();
+            })
+            .ok();
+        });
 
         let results = self.results.iter().enumerate().map(|(ix, category)| {
             let category = category.clone();
@@ -948,22 +938,13 @@ mod tests {
     // `gpui_kit::*` también exporta un `test`: el atributo que genera `gpui_kit::test` debe ser el de Rust.
     use crate::config::{Config, SourceKind, TwitchAccount, YouTubeAccount};
     use crate::ui::chat::Line;
-    use crate::ui::main_view::Shell;
     use crate::ui::settings;
+    use crate::ui::test_support::{drawer, frame, open_shell, test_config};
     use core::prelude::v1::test;
     use gpui_kit::component::WindowExt as _;
 
-    fn frame(window: &mut Window, cx: &mut App) {
-        window.refresh();
-        let _ = window.draw(cx);
-    }
-
     fn config_with_accounts() -> Config {
-        let dir = std::env::temp_dir().join(format!("midulive-chat-test-{}", std::process::id()));
-        crate::config::use_test_dir(dir);
-        let mut config = Config::default();
-        config.audio.mic_enabled = false;
-        config.audio.system_enabled = false;
+        let mut config = test_config("chat-test");
         config.ui.twitch_panel = true;
         config.twitch = Some(TwitchAccount {
             user_id: "1".into(),
@@ -985,24 +966,8 @@ mod tests {
     /// reconstruyen, pero un mensaje nuevo sí se ve.
     #[gpui_kit::test]
     fn chat_panel_is_rebuilt_only_when_it_changes(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-        });
-        let config = config_with_accounts();
-        let (handle, shell) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Shell::new(config, window, cx))
-                })
-            })
-            .expect("open window");
-        let draw = |cx: &mut TestAppContext| {
-            cx.update_window(handle, |_, window, cx| {
-                let _ = window.draw(cx);
-            })
-            .unwrap()
-        };
+        let (handle, shell) = open_shell(cx, config_with_accounts(), None);
+        let draw = drawer(handle);
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
         draw(cx);
         let (main, panel) = shell.read_with(cx, |s, _| (s.main().clone(), s.chat_panel().cloned()));
@@ -1024,21 +989,7 @@ mod tests {
     #[gpui_kit::test]
     #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
     fn empty_chat_notice_stays_inside_the_panel(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-        });
-        let config = config_with_accounts();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: size(px(1320.), px(860.)),
-            })),
-            ..WindowOptions::default()
-        };
-        let (handle, shell) = cx
-            .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
-            .expect("open window");
+        let (handle, shell) = open_shell(cx, config_with_accounts(), Some(size(px(1320.), px(860.))));
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
         let main = shell.read_with(cx, |s, _| s.main().clone());
         let mut cx = VisualTestContext::from_window(handle, cx);
@@ -1051,18 +1002,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn clicking_anywhere_on_a_message_toggles_it_on_stream(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-        });
-        let config = config_with_accounts();
-        let (handle, shell) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Shell::new(config, window, cx))
-                })
-            })
-            .expect("open window");
+        let (handle, shell) = open_shell(cx, config_with_accounts(), None);
         let main = shell.read_with(cx, |s, _| s.main().clone());
         let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
         twitch.update(cx, |t, cx| t.fake_session(cx));
@@ -1104,18 +1044,7 @@ mod tests {
     fn twitch_subscriptions_show_one_alert_at_a_time(cx: &mut TestAppContext) {
         use crate::config::{TwitchAlertEvent, TwitchAlertStyle};
         use crate::twitch::chat::{ChatEvent, ChatMessage, NoticeKind};
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-        });
-        let config = config_with_accounts();
-        let (handle, shell) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Shell::new(config, window, cx))
-                })
-            })
-            .expect("open window");
+        let (handle, shell) = open_shell(cx, config_with_accounts(), None);
         let main = shell.read_with(cx, |s, _| s.main().clone());
         let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
         twitch.update(cx, |t, cx| t.fake_session(cx));
@@ -1175,18 +1104,7 @@ mod tests {
     #[gpui_kit::test]
     #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
     fn moderator_alerts_are_pinned_once_out_of_view(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-        });
-        let config = config_with_accounts();
-        let (handle, shell) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Shell::new(config, window, cx))
-                })
-            })
-            .expect("open window");
+        let (handle, shell) = open_shell(cx, config_with_accounts(), None);
         let main = shell.read_with(cx, |s, _| s.main().clone());
         let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
         twitch.update(cx, |t, cx| t.fake_session(cx));
@@ -1225,19 +1143,8 @@ mod tests {
     #[gpui_kit::test]
     #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
     fn zooms_the_chat_and_hides_the_message_from_the_preview(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-            crate::ui::bind_keys(cx);
-        });
-        let config = config_with_accounts();
-        let (handle, shell) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Shell::new(config, window, cx))
-                })
-            })
-            .expect("open window");
+        let (handle, shell) = open_shell(cx, config_with_accounts(), None);
+        cx.update(crate::ui::bind_keys);
         let main = shell.read_with(cx, |s, _| s.main().clone());
         let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
         twitch.update(cx, |t, cx| t.fake_session(cx));
@@ -1270,18 +1177,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn combined_chat_info_on_stream_and_settings(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-        });
-        let config = config_with_accounts();
-        let (handle, shell) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Shell::new(config, window, cx))
-                })
-            })
-            .expect("open window");
+        let mut config = config_with_accounts();
+        config.scenes[0].sources.push(crate::config::Source::new(
+            "Chat", crate::config::SourceKind::ChatFeed(Default::default()), (1920, 1080),
+        ));
+        let (handle, shell) = open_shell(cx, config, None);
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
         let (main, panel) = shell.read_with(cx, |s, _| (s.main().clone(), s.chat_panel().cloned()));
         let panel = panel.expect("el panel se muestra con una cuenta conectada");

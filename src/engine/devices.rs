@@ -188,6 +188,13 @@ impl SampleHandler for Sink {
             return;
         }
         self.mark_alive();
+        if let Some(seen) = &self.seen && slot.standby.load(Ordering::Relaxed) {
+            let now = super::sys::now_ns();
+            if !slot.camera_due(now) {
+                seen.store(now, Ordering::Relaxed);
+                return;
+            }
+        }
         // Los frames "idle" de ScreenCaptureKit no traen imagen: se ignoran.
         let image = sample.image();
         if debug_capture() {
@@ -329,7 +336,7 @@ pub struct ShareableContent {
 /// Lista pantallas y ventanas capturables. Bloquea como mucho ~3 s; llamar fuera del hilo de UI.
 pub fn list_shareable() -> ShareableContent {
     let (tx, rx) = crossbeam_channel::bounded(1);
-    platform::capture::fetch_shareable(move |content| {
+    platform::capture::fetch_shareable(true, move |content| {
         let mut out = ShareableContent::default();
         if let Some(content) = content {
             for display in content.displays() {
@@ -343,8 +350,9 @@ pub fn list_shareable() -> ShareableContent {
             let own_pid = std::process::id() as i32;
             for window in content.windows() {
                 let Some((app, pid)) = window.app else { continue };
+                // Sin filtrar por título: hay ventanas normales sin él (el cliente de
+                // League of Legends, otras apps CEF); el selector usa el nombre de la app.
                 if window.layer != 0
-                    || window.title.is_empty()
                     || window.width < 120.0
                     || window.height < 80.0
                     || pid == own_pid
@@ -394,6 +402,88 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
     platform::capture::list_devices(true).into_iter().map(to_info).collect()
 }
 
+/// Una resolución que ofrece una cámara, con sus fps y formatos de píxel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraMode {
+    pub width: u32,
+    pub height: u32,
+    /// Rangos de fps (mínimo, máximo), sin repetir y de más a menos fps.
+    pub rates: Vec<(f64, f64)>,
+    /// Formatos de píxel con nombre legible (NV12, YUY2, MJPEG…), sin repetir.
+    pub pixel_formats: Vec<String>,
+}
+
+/// Lo que puede capturar una cámara y cómo está configurada ahora.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CameraModes {
+    /// De mayor a menor resolución.
+    pub modes: Vec<CameraMode>,
+    /// Formato activo: ancho, alto y fps (si la cámara los fija).
+    pub active: Option<(u32, u32, Option<f64>)>,
+}
+
+/// Formatos que ofrece la cámara `device_id` (vacío: la predeterminada).
+pub fn camera_modes(device_id: &str) -> CameraModes {
+    let id = Some(device_id).filter(|id| !id.is_empty());
+    group_camera_modes(platform::capture::video_formats(id))
+}
+
+fn group_camera_modes(formats: platform::capture::VideoFormats) -> CameraModes {
+    let mut modes: Vec<CameraMode> = Vec::new();
+    for format in formats.formats {
+        let index = match modes.iter().position(|m| (m.width, m.height) == (format.width, format.height)) {
+            Some(index) => index,
+            None => {
+                modes.push(CameraMode { width: format.width, height: format.height, rates: Vec::new(), pixel_formats: Vec::new() });
+                modes.len() - 1
+            }
+        };
+        let mode = &mut modes[index];
+        for (min, max) in format.rates {
+            let same = |&(a, b): &(f64, f64)| (a - min).abs() < 0.01 && (b - max).abs() < 0.01;
+            if !mode.rates.iter().any(same) {
+                mode.rates.push((min, max));
+            }
+        }
+        let name = pixel_format_name(&format.pixel_format);
+        if !mode.pixel_formats.contains(&name) {
+            mode.pixel_formats.push(name);
+        }
+    }
+    for mode in &mut modes {
+        mode.rates.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.total_cmp(&a.0)));
+    }
+    modes.sort_by_key(|m| std::cmp::Reverse((u64::from(m.width) * u64::from(m.height), m.width)));
+    CameraModes { modes, active: formats.active }
+}
+
+/// Nombre habitual de un formato de píxel de cámara (su código si no se conoce).
+fn pixel_format_name(code: &str) -> String {
+    match code {
+        "420v" | "420f" => "NV12",
+        "yuvs" => "YUY2",
+        "2vuy" => "UYVY",
+        "dmb1" | "jpeg" => "MJPEG",
+        "avc1" => "H.264",
+        "hvc1" => "HEVC",
+        "BGRA" => "BGRA",
+        other => other,
+    }
+    .to_string()
+}
+
+/// fps legibles: «30», «29,97» o «59,94» (con coma o punto según el idioma).
+pub fn format_fps(rate: f64) -> String {
+    let rounded = rate.round();
+    let text = if (rate - rounded).abs() < 0.005 { format!("{rounded:.0}") } else { format!("{rate:.2}") };
+    if crate::i18n::is_english() { text } else { text.replace('.', ",") }
+}
+
+/// Un rango de fps legible: «60» o «1–30».
+pub fn format_fps_range((min, max): (f64, f64)) -> String {
+    if (max - min).abs() < 0.01 { format_fps(max) } else { format!("{}–{}", format_fps(min), format_fps(max)) }
+}
+
 pub fn list_microphones() -> Vec<DeviceInfo> {
     platform::capture::list_devices(false).into_iter().map(to_info).collect()
 }
@@ -415,6 +505,20 @@ pub fn name_from_unique_id(id: &str) -> Option<String> {
 }
 
 // ---------- Captura de pantalla / ventana / audio del sistema ----------
+
+/// Ajustes → General → «Ocultar las notificaciones». Es de todo el proceso
+/// (sólo hay un motor) y las capturas en marcha lo siguen al momento.
+static HIDE_NOTIFICATIONS: AtomicBool = AtomicBool::new(true);
+
+/// Oculta (o deja de ocultar) los avisos de macOS en las capturas de pantalla y
+/// del audio del sistema, también en las que ya están en marcha.
+pub fn set_hide_notifications(on: bool) {
+    HIDE_NOTIFICATIONS.store(on, Ordering::Relaxed);
+}
+
+/// Cada cuántas vueltas de la vigilancia (de 100 ms) se mira si el Centro de
+/// notificaciones se ha reiniciado.
+const NOTIFICATION_CENTER_CHECK: u32 = 20;
 
 #[derive(Clone, Debug)]
 pub enum ScreenTarget {
@@ -448,6 +552,7 @@ fn build_stream(
     cancelled: Arc<AtomicBool>,
     health: Arc<ScreenHealth>,
     stall_at: Option<Instant>,
+    hide_notifications: bool,
 ) -> Option<ScreenStream> {
     let audio_only = matches!(target, ScreenTarget::SystemAudio);
     let options = StreamOptions {
@@ -465,19 +570,28 @@ fn build_stream(
         // Nunca otra pantalla en lugar de la elegida: podría enseñar en directo
         // lo que no se quiere enseñar. Si no está, se espera a que vuelva.
         exact_display: true,
+        hide_notifications,
     };
     let slot = if audio_only { None } else { slot };
     let sink = Arc::new(Sink { slot, audio, seen: None, cancelled, stall_at, health: Some(health) });
     ScreenStream::build(content, &target.stream_target(content)?, options, sink)
 }
 
-/// Intervalo entre frames de una captura de vídeo: el del lienzo o, mientras
-/// nadie usa los frames (ventana oculta y sin emisión ni grabación), 1 por
-/// segundo. Así no se capturan 30-60 frames por segundo para nada, y al volver
-/// a usarse hay una imagen reciente desde el primer momento.
-fn frame_interval(fps: u32, active: bool) -> CMTime {
-    let (value, timescale) = if active { (1, fps.max(1) as i32) } else { (1, 1) };
-    CMTime { value, timescale, flags: CMTimeFlags::Valid, epoch: 0 }
+/// Mantiene una imagen reciente de las otras escenas durante el directo.
+fn screen_fps(fps: u32, active: bool, standby: bool) -> u32 {
+    if !active { 1 } else if standby { fps.min(5) } else { fps }
+}
+
+#[test]
+fn screen_cadence_tracks_each_scene_without_exceeding_the_canvas_rate() {
+    assert_eq!(screen_fps(60, true, false), 60);
+    assert_eq!(screen_fps(60, true, true), 5);
+    assert_eq!(screen_fps(60, false, true), 1);
+    assert_eq!(screen_fps(3, true, true), 3);
+}
+
+fn frame_interval(fps: u32) -> CMTime {
+    CMTime { value: 1, timescale: fps.max(1) as i32, flags: CMTimeFlags::Valid, epoch: 0 }
 }
 
 /// Sin ninguna llamada de ScreenCaptureKit (ni siquiera sin imagen) durante
@@ -536,16 +650,26 @@ impl ScreenCapture {
                     }
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     let (target2, slot2, audio2, cancelled3) = (target.clone(), slot.clone(), audio.clone(), cancelled2.clone());
-                    let mut was_active = active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed));
-                    let interval = frame_interval(fps, was_active);
+                    let cadence = || screen_fps(
+                        fps,
+                        active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed)),
+                        slot.as_ref().is_some_and(|s| s.standby.load(Ordering::Relaxed)),
+                    );
+                    let mut current_fps = cadence();
+                    let interval = frame_interval(current_fps);
                     let health = Arc::new(ScreenHealth::default());
                     let health2 = health.clone();
                     static SCREEN_STALL: AtomicBool = AtomicBool::new(false);
                     let stall_at = active.is_some().then(|| take_fault("screen-stall", &SCREEN_STALL)).flatten()
                         .map(|after| Instant::now() + after);
-                    platform::capture::fetch_shareable(move |content| {
+                    // Una ventana sola no enseña los avisos: sólo se ocultan al capturar
+                    // la pantalla entera o el audio del sistema. Los procesos se miran
+                    // antes de pedir el contenido: si se reinicia entre medias, se nota.
+                    let hide = !matches!(target, ScreenTarget::Window(_)) && HIDE_NOTIFICATIONS.load(Ordering::Relaxed);
+                    let notification_pids = if hide { platform::capture::notification_center_pids() } else { Vec::new() };
+                    platform::capture::fetch_shareable(!hide, move |content| {
                         let stream = content.and_then(|content| {
-                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), health2.clone(), stall_at)
+                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), health2.clone(), stall_at, hide)
                         });
                         let _ = tx.try_send(stream);
                     });
@@ -564,14 +688,17 @@ impl ScreenCapture {
                             log::info!("Captura de {target:?} reabierta");
                         }
                         warned = false;
-                        // Sigue a los consumidores (a los fps del lienzo mientras se usan
-                        // los frames y a 1 fps mientras no) y vigila que siga en marcha.
+                        // Sigue la cadencia de cada escena y vigila que siga en marcha.
                         let mut user_stopped = false;
+                        // Hay que rehacer el filtro de los avisos: se reabre sin esperar.
+                        let mut refilter = false;
+                        let mut ticks = 0u32;
                         let started_at = Instant::now();
                         static SCREEN_STOP: AtomicBool = AtomicBool::new(false);
                         let simulated_stop = active.is_some().then(|| take_fault("screen-stop", &SCREEN_STOP)).flatten();
                         while !cancelled2.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(100));
+                            ticks = ticks.wrapping_add(1);
                             let simulated = simulated_stop.is_some_and(|after| started_at.elapsed() >= after);
                             if simulated && simulated_stop.is_some() {
                                 log::warn!("Fallo simulado: el sistema detiene la captura de {target:?}");
@@ -597,7 +724,7 @@ impl ScreenCapture {
                             // quedaría congelada en el directo. Sólo mientras se usan los
                             // frames; parada a propósito por el usuario, no cuenta.
                             let silent_ns = super::sys::now_ns().saturating_sub(health.alive.load(Ordering::Relaxed));
-                            if was_active && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
+                            if current_fps > 1 && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
                                 if failed_reopens == 0 || failed_reopens.is_power_of_two() {
                                     log::warn!(
                                         "La captura de {target:?} no entrega nada desde hace {:.1} s; se vuelve a abrir",
@@ -627,27 +754,45 @@ impl ScreenCapture {
                                     break;
                                 }
                             }
-                            let Some(active) = &active else { continue };
-                            let now_active = active.load(Ordering::Relaxed);
-                            if now_active == was_active {
+                            // Se ha cambiado la opción de ocultar los avisos o se ha reiniciado
+                            // el Centro de notificaciones (el filtro va por proceso).
+                            if !user_stopped && !matches!(target, ScreenTarget::Window(_)) {
+                                let wanted = HIDE_NOTIFICATIONS.load(Ordering::Relaxed);
+                                let restarted = wanted
+                                    && ticks.is_multiple_of(NOTIFICATION_CENTER_CHECK)
+                                    && platform::capture::notification_center_pids() != notification_pids;
+                                if wanted != hide || restarted {
+                                    log::info!("Se rehace el filtro de los avisos de {target:?} (ocultos: {wanted})");
+                                    if let Some(stream) = running2.lock().take() {
+                                        stream.stop();
+                                    }
+                                    refilter = true;
+                                    break;
+                                }
+                            }
+                            if active.is_none() { continue; }
+                            let next_fps = cadence();
+                            if next_fps == current_fps {
                                 continue;
                             }
-                            was_active = now_active;
+                            current_fps = next_fps;
                             // Al acelerar, la cuenta empieza con el intervalo nuevo.
                             health.alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
                             if let Some(running) = running2.lock().as_ref() {
-                                running.set_frame_interval(frame_interval(fps, now_active));
+                                running.set_frame_interval(frame_interval(current_fps));
                             }
                         }
                         if cancelled2.load(Ordering::Relaxed) {
                             return;
                         }
                         reopening = true;
+                        if refilter {
+                            continue;
+                        }
                         failed_reopens = if started_at.elapsed() > Duration::from_secs(30) { 0 } else { failed_reopens + 1 };
                         let wait = Duration::from_millis(500 << failed_reopens.min(5)).min(Duration::from_secs(10));
-                        let until = Instant::now() + wait;
-                        while Instant::now() < until && !cancelled2.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(100));
+                        if !super::sys::sleep_unless(&cancelled2, wait) {
+                            return;
                         }
                         continue;
                     }
@@ -655,11 +800,8 @@ impl ScreenCapture {
                         warned = true;
                         log::warn!("Origen de captura no disponible todavía ({target:?}); se reintentará");
                     }
-                    for _ in 0..30 {
-                        if cancelled2.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
+                    if !super::sys::sleep_unless(&cancelled2, Duration::from_secs(3)) {
+                        return;
                     }
                 }
             });
@@ -889,6 +1031,41 @@ mod tests {
         (0..(SAMPLE_RATE as f32 * seconds) as usize)
             .map(|i| if i % cycle < gap { 0.0 } else { (i as f32 * 0.031).sin() * 0.04 + 0.001 })
             .collect()
+    }
+
+    #[test]
+    fn camera_formats_are_grouped_by_resolution() {
+        use platform::capture::{VideoFormat, VideoFormats};
+        let format = |width, height, pixel: &str, rates: &[(f64, f64)]| VideoFormat {
+            width,
+            height,
+            pixel_format: pixel.into(),
+            rates: rates.to_vec(),
+        };
+        let modes = group_camera_modes(VideoFormats {
+            formats: vec![
+                format(1280, 720, "420v", &[(1.0, 30.0)]),
+                format(1920, 1080, "yuvs", &[(30.0, 30.0)]),
+                format(1920, 1080, "420v", &[(60.0, 60.0), (30.0, 30.0)]),
+                format(1920, 1080, "dmb1", &[(59.94, 59.94)]),
+            ],
+            active: Some((1920, 1080, Some(30.0))),
+        });
+        let summary: Vec<_> = modes
+            .modes
+            .iter()
+            .map(|m| (m.width, m.height, m.rates.iter().map(|r| format_fps_range(*r).replace(',', ".")).collect::<Vec<_>>(), m.pixel_formats.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (1920, 1080, vec!["60".into(), "59.94".into(), "30".into()], vec!["YUY2".to_string(), "NV12".into(), "MJPEG".into()]),
+                (1280, 720, vec!["1–30".into()], vec!["NV12".into()]),
+            ]
+        );
+        assert_eq!(modes.active, Some((1920, 1080, Some(30.0))));
+        // 30000/1001 (lo que anuncian las capturadoras a «30» fps NTSC).
+        assert_eq!(format_fps(30000.0 / 1001.0).replace(',', "."), "29.97");
     }
 
     #[test]

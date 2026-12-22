@@ -20,6 +20,9 @@
 	<string>© 2026 Miguel Ángel Durán (midudev). GPL-3.0.</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<!-- El mínimo real lo comprueba la app al arrancar; por qué, en src/requirements.rs. -->
+	<key>MidulivePlatformMinimum</key>
+	<string>15.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSApplicationCategoryType</key>

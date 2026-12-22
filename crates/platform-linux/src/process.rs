@@ -9,6 +9,11 @@ pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Si sigue en marcha el proceso `pid`.
+pub fn is_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
 /// Clase de calidad de servicio (QoS) de un hilo. Misma API que en macOS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadQos {

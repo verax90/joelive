@@ -148,6 +148,52 @@ struct Pipeline {
     governor: Option<Mutex<Governor>>,
 }
 
+impl Pipeline {
+    /// Abre el codificador de `cfg` volcando en un reparto nuevo, que ya lleva
+    /// los metadatos del flujo. Abrirlo y precalentarlo tarda: se hace fuera de
+    /// `session.lock()` para no bloquear las estadísticas de la interfaz.
+    ///
+    /// En un Mac Intel el codificador por hardware depende del modelo (chip T2 o
+    /// Quick Sync). Si falta el pedido se usa el siguiente que haya, HEVC → H.264 →
+    /// software, en vez de quedarse sin emitir o sin grabar. En Apple Silicon
+    /// siempre están, y un fallo pasajero no debe dejar todo el directo por software.
+    fn open(cfg: &VideoEncoderConfig, audio_kbps: u32, governed: bool) -> Result<Self> {
+        let error = match Self::open_exact(cfg, audio_kbps, governed) {
+            Err(error) if cfg!(target_arch = "x86_64") => error,
+            opened => return opened,
+        };
+        let next = match cfg.kind {
+            EncoderKind::HevcHardware => EncoderKind::H264Hardware,
+            EncoderKind::H264Hardware => EncoderKind::H264Software,
+            EncoderKind::H264Software => return Err(error),
+        };
+        log::warn!("{error:#}; se usa {}", next.label());
+        let mut pipeline = Self::open(&VideoEncoderConfig { kind: next, ..cfg.clone() }, audio_kbps, governed)?;
+        if next == EncoderKind::H264Software {
+            // Para el diagnóstico sigue siendo el de hardware, que va por CPU sin pedirlo.
+            pipeline.kind = EncoderKind::H264Hardware;
+        }
+        Ok(pipeline)
+    }
+
+    fn open_exact(cfg: &VideoEncoderConfig, audio_kbps: u32, governed: bool) -> Result<Self> {
+        let info = SessionInfo {
+            width: cfg.width,
+            height: cfg.height,
+            fps: cfg.fps,
+            video_kbps: cfg.bitrate_kbps,
+            audio_kbps,
+            hevc: cfg.kind.is_hevc(),
+        };
+        let hub = Arc::new(Hub::default());
+        hub.push(&flv::metadata_packet(&info.stream_info()));
+        let sink_hub = hub.clone();
+        let encoder = Arc::new(VideoEncoder::new(cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        let governor = governed.then(|| Mutex::new(Governor::new(cfg.bitrate_kbps, 1)));
+        Ok(Self { encoder, kind: cfg.kind, hub, info, governor })
+    }
+}
+
 struct Session {
     /// Por lienzo: [principal, vertical].
     pipelines: [Option<Pipeline>; 2],
@@ -202,10 +248,10 @@ impl CaptureSlot {
     }
 
     fn frame(&self) -> Option<SourceFrame> {
-        if let Some((frame, person)) = self.mask.as_ref().and_then(|m| m.get()) {
-            return Some(SourceFrame { frame, person: Some(person) });
+        if let Some((frame, person, stamp)) = self.mask.as_ref().and_then(|m| m.get()) {
+            return Some(SourceFrame { frame, person: Some(person), stamp });
         }
-        self.raw.get().map(|frame| SourceFrame { frame, person: None })
+        self.raw.stamped().map(|(frame, stamp)| SourceFrame { frame, person: None, stamp })
     }
 }
 
@@ -285,6 +331,30 @@ pub struct Stats {
     pub encoders: Vec<EncoderStatus>,
     /// Twitch Enhanced Broadcasting en la emisión en curso.
     pub enhanced: Option<EnhancedState>,
+}
+
+impl Stats {
+    /// Cuenta los frames fallidos de un codificador y lo añade a la lista.
+    /// Los codificados se cuentan aparte: cada sesión los suma a su manera.
+    fn add_encoder(&mut self, canvas: Canvas, kind: EncoderKind, encoder: &VideoEncoder, detail: Option<String>) {
+        self.frames_failed += encoder.frames_failed();
+        self.encoders.push(EncoderStatus { canvas, kind, hardware: encoder.hardware(), detail });
+    }
+
+    /// Estado y bitrate de cada destino de un reparto.
+    fn add_destinations(&mut self, broadcaster: &Broadcaster) {
+        for status in broadcaster.statuses() {
+            let kbps = status.kbps.load(Ordering::Relaxed);
+            self.total_kbps += kbps;
+            self.dests.push(DestStats {
+                id: status.id,
+                state: Some(status.state()),
+                kbps,
+                dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
+                total_frames: status.total_frames.load(Ordering::Relaxed),
+            });
+        }
+    }
 }
 
 /// Estado de la imagen de una fuente antes de emitir.
@@ -376,6 +446,11 @@ fn shown(source: &Source, vertical: bool) -> bool {
     source.visible || (vertical && source.layout(Canvas::Vertical).visible)
 }
 
+fn drawable(source: &Source, canvas: Canvas) -> bool {
+    let layout = source.layout(canvas);
+    layout.visible && source.opacity > 0.001 && layout.w >= 1.0 && layout.h >= 1.0
+}
+
 /// Capturas que conviene tener abiertas en directo aunque no se vean: las que
 /// tardan en dar su primera imagen (abrir una pantalla o una cámara lleva de
 /// 0,2 a 1 s, más que una transición). Los vídeos y las páginas no: sonarían o
@@ -401,6 +476,17 @@ impl Inner {
         let previous = std::mem::replace(&mut *self.render_session.lock(), next);
         // El último Arc puede drenar VideoToolbox al soltarse, fuera del cerrojo de render.
         drop(previous);
+    }
+
+    /// Cambia el tamaño del lienzo vertical (`None`: desactivado). `true` si
+    /// cambió: quien llama decide cuándo resincronizar capturas y recomponer.
+    fn set_vertical_size(&self, size: Option<(u32, u32)>) -> bool {
+        let mut current = self.vertical.lock();
+        if *current == size {
+            return false;
+        }
+        *current = size;
+        true
     }
 
     /// Vuelve a abrir la captura `key` conservando su hueco de frames: la fuente
@@ -443,6 +529,7 @@ impl Inner {
             .filter(|s| shown(s, vertical))
             .collect();
         let mut needed: Vec<CaptureKey> = sources.iter().filter_map(|s| CaptureKey::for_source(&s.kind)).collect();
+        let foreground = needed.len();
         if self.stream_started.lock().is_some() || self.record_started.lock().is_some() {
             for key in self.standby.lock().iter() {
                 if !needed.contains(key) {
@@ -466,11 +553,14 @@ impl Inner {
             // composición (al acabar una transición) ni en el de la interfaz.
             platform::process::spawn_detached("midulive-close-capture", move || drop(removed));
         }
-        for key in needed {
-            if captures.contains_key(&key) {
+        for (index, key) in needed.into_iter().enumerate() {
+            let standby = index >= foreground;
+            if let Some(entry) = captures.get(&key) {
+                entry.slot.standby.store(standby, Ordering::Relaxed);
                 continue;
             }
             let slot = Arc::new(FrameSlot::default());
+            slot.standby.store(standby, Ordering::Relaxed);
             let control = matches!(key, CaptureKey::Video(_)).then(|| {
                 let control = Arc::new(VideoControl::default());
                 self.mixer.add_input(&control.audio);
@@ -525,6 +615,8 @@ impl Engine {
     /// Crea el motor y arranca el hilo de composición. Devuelve también el canal
     /// que avisa a la UI de que hay un frame de preview nuevo.
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
+        // Antes de abrir ninguna captura: la primera ya sale sin los avisos.
+        super::devices::set_hide_notifications(config.hide_notifications);
         let (preview_tx, preview_rx) = async_channel::bounded(1);
         let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
         let inner = Arc::new(Inner {
@@ -607,7 +699,14 @@ impl Engine {
         *self.inner.chat_messages.lock() = Arc::new(messages);
     }
 
-    #[cfg(test)]
+    pub fn wants_chat_feed(&self) -> bool {
+        let vertical = self.inner.vertical.lock().is_some();
+        let wanted = |scene: &Scene| scene.sources.iter().any(|s| {
+            matches!(s.kind, SourceKind::ChatFeed(_)) && (drawable(s, Canvas::Main) || (vertical && drawable(s, Canvas::Vertical)))
+        });
+        wanted(&self.inner.scene.lock()) || self.inner.active_transition.lock().as_ref().is_some_and(|t| wanted(&t.from))
+    }
+
     pub fn chat_messages(&self) -> Arc<Vec<crate::config::ChatMessage>> {
         self.inner.chat_messages.lock().clone()
     }
@@ -663,6 +762,12 @@ impl Engine {
         }
     }
 
+    /// Oculta (o deja de ocultar) los avisos de macOS en las capturas de pantalla
+    /// y del audio del sistema. Las que están en marcha se reabren al momento.
+    pub fn set_hide_notifications(&self, on: bool) {
+        super::devices::set_hide_notifications(on);
+    }
+
     pub fn set_transition(&self, transition: TransitionSettings) {
         *self.inner.transition.lock() = transition;
     }
@@ -704,10 +809,7 @@ impl Engine {
         if vertical_live {
             return;
         }
-        let mut current = self.inner.vertical.lock();
-        if *current != size {
-            *current = size;
-            drop(current);
+        if self.inner.set_vertical_size(size) {
             self.inner.scene_version.fetch_add(1, Ordering::Release);
             self.inner.sync_captures();
         }
@@ -893,8 +995,6 @@ impl Engine {
     }
 
     /// Codificador y reparto del lienzo `canvas`, creándolos si hace falta.
-    /// El codificador se abre y precalienta fuera de `session.lock()` para no
-    /// bloquear las consultas de estadísticas desde la interfaz.
     fn ensure_pipeline(&self, canvas: Canvas, config: &Config) -> Result<Arc<Hub>> {
         let _init = self.inner.pipeline_init.lock();
         {
@@ -912,11 +1012,7 @@ impl Engine {
             Canvas::Main => (video.width, video.height),
             Canvas::Vertical => {
                 let size = (config.vertical.width, config.vertical.height);
-                let mut v = self.inner.vertical.lock();
-                if *v != Some(size) {
-                    *v = Some(size);
-                    vertical_changed = true;
-                }
+                vertical_changed = self.inner.set_vertical_size(Some(size));
                 size
             }
         };
@@ -932,16 +1028,6 @@ impl Engine {
         if video_kbps < config.canvas_bitrate(canvas) {
             log::info!("{width}×{height}: {video_kbps} kbps, el máximo que admiten todos sus destinos");
         }
-        let info = SessionInfo {
-            width,
-            height,
-            fps: video.fps,
-            video_kbps,
-            audio_kbps: out.audio_bitrate_kbps,
-            hevc: kind.is_hevc(),
-        };
-        let hub = Arc::new(Hub::default());
-        hub.push(&flv::metadata_packet(&info.stream_info()));
         let encoder_cfg = VideoEncoderConfig {
             width,
             height,
@@ -954,18 +1040,29 @@ impl Engine {
             real_time: true,
             quality: None,
         };
-        let sink_hub = hub.clone();
-        let encoder = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        let pipeline = Pipeline::open(&encoder_cfg, out.audio_bitrate_kbps, out.dynamic_bitrate)?;
+        let hub = pipeline.hub.clone();
+        self.install_pipeline(config, pipeline, |session| &mut session.pipelines[ix(canvas)])?;
+        Ok(hub)
+    }
+
+    /// Pone `pipeline` en su hueco de la sesión (creándola si hace falta), con
+    /// el audio, y se lo pasa al compositor.
+    fn install_pipeline(
+        &self,
+        config: &Config,
+        pipeline: Pipeline,
+        slot: impl FnOnce(&mut Session) -> &mut Option<Pipeline>,
+    ) -> Result<()> {
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
-        session.audio.add(&hub);
-        let governor = out.dynamic_bitrate.then(|| Mutex::new(Governor::new(video_kbps, 1)));
-        session.pipelines[ix(canvas)] = Some(Pipeline { encoder, kind, hub: hub.clone(), info, governor });
+        session.audio.add(&pipeline.hub);
+        *slot(session) = Some(pipeline);
         self.inner.publish_encoders(Some(session));
         drop(guard);
         // Fuerza recomposición a resolución completa en el siguiente tick.
         self.inner.scene_version.fetch_add(1, Ordering::Release);
-        Ok(hub)
+        Ok(())
     }
 
     /// Suelta los lienzos que ya no emiten ni graban (y la sesión si no queda ninguno).
@@ -1009,16 +1106,6 @@ impl Engine {
         }
         let out = &config.output;
         let kind = out.record_codec.encoder_kind();
-        let info = SessionInfo {
-            width: video.width,
-            height: video.height,
-            fps: video.fps,
-            video_kbps,
-            audio_kbps: out.audio_bitrate_kbps,
-            hevc: kind.is_hevc(),
-        };
-        let hub = Arc::new(Hub::default());
-        hub.push(&flv::metadata_packet(&info.stream_info()));
         let encoder_cfg = VideoEncoderConfig {
             width: video.width,
             height: video.height,
@@ -1031,18 +1118,10 @@ impl Engine {
             real_time: false,
             quality: out.record_quality.vt_quality(),
         };
-        let sink_hub = hub.clone();
-        let encoder = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
-        let mut guard = self.inner.session.lock();
-        let session = self.ensure_session(&mut guard, config)?;
-        session.audio.add(&hub);
-        let requester = requester_for(&encoder);
-        let stream_info = info.stream_info();
-        session.recording = Some(Pipeline { encoder, kind, hub: hub.clone(), info, governor: None });
-        self.inner.publish_encoders(Some(session));
-        drop(guard);
-        self.inner.scene_version.fetch_add(1, Ordering::Release);
-        Ok((hub, stream_info, requester))
+        let pipeline = Pipeline::open(&encoder_cfg, out.audio_bitrate_kbps, false)?;
+        let opened = (pipeline.hub.clone(), pipeline.info.stream_info(), requester_for(&pipeline.encoder));
+        self.install_pipeline(config, pipeline, |session| &mut session.recording)?;
+        Ok(opened)
     }
 
     fn keyframe_requester(&self, canvas: Canvas) -> KeyframeRequester {
@@ -1360,30 +1439,14 @@ impl Engine {
             for (canvas, pipeline) in Canvas::ALL.into_iter().zip(&session.pipelines) {
                 let Some(pipeline) = pipeline else { continue };
                 stats.frames_encoded += pipeline.encoder.frames_encoded();
-                stats.frames_failed += pipeline.encoder.frames_failed();
-                stats.encoders.push(EncoderStatus {
-                    canvas,
-                    kind: pipeline.kind,
-                    hardware: pipeline.encoder.hardware(),
-                    detail: None,
-                });
+                stats.add_encoder(canvas, pipeline.kind, &pipeline.encoder, None);
                 stats.bitrates.push(CanvasBitrate {
                     canvas,
                     current: pipeline.encoder.bitrate_kbps(),
                     target: pipeline.info.video_kbps,
                 });
                 if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
-                    for status in b.statuses() {
-                        let kbps = status.kbps.load(Ordering::Relaxed);
-                        stats.total_kbps += kbps;
-                        stats.dests.push(DestStats {
-                            id: status.id,
-                            state: Some(status.state()),
-                            kbps,
-                            dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
-                            total_frames: status.total_frames.load(Ordering::Relaxed),
-                        });
-                    }
+                    stats.add_destinations(b);
                 }
                 if let Some(r) = pipeline.hub.recorder.read().as_ref() {
                     stats.record_bytes = r.bytes.load(Ordering::Relaxed);
@@ -1393,13 +1456,7 @@ impl Engine {
                 if session.pipelines[0].is_none() {
                     stats.frames_encoded += recording.encoder.frames_encoded();
                 }
-                stats.frames_failed += recording.encoder.frames_failed();
-                stats.encoders.push(EncoderStatus {
-                    canvas: Canvas::Main,
-                    kind: recording.kind,
-                    hardware: recording.encoder.hardware(),
-                    detail: Some(tr("Grabación", "Recording").into()),
-                });
+                stats.add_encoder(Canvas::Main, recording.kind, &recording.encoder, Some(tr("Grabación", "Recording").into()));
                 if let Some(r) = recording.hub.recorder.read().as_ref() {
                     stats.record_bytes = r.bytes.load(Ordering::Relaxed);
                 }
@@ -1560,6 +1617,17 @@ struct RenderInput {
     last_size: Option<(usize, usize)>,
 }
 
+impl Drop for RenderInput {
+    fn drop(&mut self) {
+        if !self.size_only {
+            self.slot.raw.video_users.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(mask) = &self.slot.mask {
+            mask.release();
+        }
+    }
+}
+
 impl RenderInput {
     fn changed(&mut self) -> bool {
         let generation = self.slot.generation();
@@ -1607,11 +1675,16 @@ impl RenderScene {
             if let Some(key) = CaptureKey::for_source(&source.kind)
                 && let Some(mut slot) = slots.get(&key).cloned()
             {
-                if !source.effects.remove_background {
-                    slot.mask = None;
-                }
                 let outside = source.x >= w || source.y >= h || source.x + source.w <= 0.0 || source.y + source.h <= 0.0;
                 let size_only = background.is_some_and(|bg| i < bg) || (outside && !source.effects.shadow);
+                if !size_only {
+                    slot.raw.video_users.fetch_add(1, Ordering::Relaxed);
+                }
+                if size_only || !source.effects.remove_background {
+                    slot.mask = None;
+                } else if let Some(mask) = &slot.mask {
+                    mask.acquire();
+                }
                 frames.insert(i, RenderInput { slot, generation: (0, 0), size_only, last_size: None });
             }
             if let SourceKind::Countdown(c) = &source.kind
@@ -1650,12 +1723,16 @@ fn submit_scene(
     now_ms: u64,
     target: Target,
     preview_size: Option<(u32, u32)>,
+    twitch_only: bool,
 ) -> Option<(super::compositor::PendingRender, Option<Vec<super::compositor::Layer>>)> {
     // Las de un `compose` anterior ya no valen.
     comp.take_twitch_layers();
     let Some((from, t, kind)) = from else {
         let mut layers = scene.layers(comp, now_ms);
         on_top_in_preview(comp, target, &mut layers);
+        if twitch_only {
+            comp.append_live_alert(&mut layers);
+        }
         let pending = comp
             .submit_frame(&layers, target, preview_size)
             .or_else(|| preview_size.and_then(|_| comp.submit_frame(&layers, target, None)))?;
@@ -1699,6 +1776,11 @@ fn requester_for(encoder: &Arc<VideoEncoder>) -> KeyframeRequester {
             encoder.request(need);
         }
     })
+}
+
+/// Reparte 30 actualizaciones en la rejilla del programa, también a 50 Hz.
+fn preview_tick(index: u64, fps: u32) -> bool {
+    fps <= 30 || (index % u64::from(fps)) * 30 % u64::from(fps) < 30
 }
 
 fn lcm(a: u64, b: u64) -> u64 {
@@ -1774,6 +1856,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
     let mut scenes: [Option<RenderScene>; 2] = [None, None];
     let mut outgoing: [Option<RenderScene>; 2] = [None, None];
     let mut was_live = [false; 2];
+    let mut last_twitch = [(false, false); 2];
+    let mut preview_dirty = [false; 2];
     let mut was_preview = [false; 2];
     let mut last_preview_size = [(0, 0); 2];
     let mut last_poke_ns = 0u64;
@@ -1901,8 +1985,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
                     | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
                     | SourceKind::TwitchAlerts(_));
-                let visible = ((is_live[0] || preview_target[0]) && source.visible)
-                    || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
+                let visible = ((is_live[0] || preview_target[0]) && drawable(source, Canvas::Main))
+                    || ((is_live[1] || preview_target[1]) && drawable(source, Canvas::Vertical));
                 *keep.entry(source.id).or_default() |= rasterized && visible;
             }
             let chat = inner.chat_highlight.lock().clone();
@@ -1912,6 +1996,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 comp.set_twitch_alert(alert.clone());
             }
         }
+        comps[0].poll_images();
+        comps[0].trim_hidden(tick);
         let chat_messages = inner.chat_messages.lock().clone();
         let feeds_changed = comps.each_mut().map(|comp| comp.update_feeds(&chat_messages, any_live));
         let preview_size = *inner.preview_size.lock();
@@ -1928,11 +2014,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             enum Submitted {
                 None,
                 Program {
-                    pending: super::compositor::PendingRender,
+                    /// `None`: no se pudo enviar (cuenta como composición fallida).
+                    pending: Option<super::compositor::PendingRender>,
                     fallback_layers: Option<Vec<super::compositor::Layer>>,
                     wants_preview: bool,
                 },
-                ProgramFailed { wants_preview: bool },
                 PreviewOnly(super::compositor::PendingRender),
             }
             let mut submitted: [Submitted; 2] = [Submitted::None, Submitted::None];
@@ -1975,12 +2061,25 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                     }
                     (outgoing[i].as_ref().unwrap(), *t, *kind)
                 });
-                let rerender = inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
+                // Una grabación o un destino nuevo puede requerir una copia
+                // limpia aunque la escena y sus píxeles sigan iguales.
+                let routing = encoder.as_ref().map_or((false, false), |(encoders, _)| {
+                    (encoders.iter().any(|e| e.2), !encoders.is_empty() && encoders.iter().all(|e| e.2))
+                });
+                let twitch_only = routing.1 && from.is_none();
+                let routing_changed = std::mem::replace(&mut last_twitch[i], routing) != routing;
+                let rerender = routing_changed || inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
                     || was_live[i] != is_live[i] || (encoder.is_some() && outputs[i].is_none())
-                    || comp.waiting_for_images() || comp.has_fresh_images()
+                    || comp.has_fresh_images()
                     || comp.animating() || comp.needs_chat_settle() || feeds_changed[i];
                 let preview_changed = wants_preview && (!was_preview[i] || preview_size[i] != last_preview_size[i]);
-                if rerender || preview_changed {
+                // No perder el último cambio si llegó entre dos ticks del
+                // preview y la escena se queda quieta (también en vertical).
+                preview_dirty[i] = wants_preview && (preview_dirty[i] || rerender || preview_changed);
+                let wants_preview = preview_dirty[i] && (preview_changed || !video.eco_preview || preview_tick(frame_index, fps));
+                let variant = wants_preview && comp.needs_alert_variant(twitch_only);
+                let rerender = rerender || variant;
+                if (rerender && encoder.is_some()) || wants_preview {
                     if encoder.is_some() {
                         if rerender {
                             // VT retiene los frames en vuelo. Suelta nuestra referencia antes de
@@ -1988,18 +2087,21 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                             outputs[i] = None;
                             twitch_outputs[i] = None;
                             // Con una alerta de Twitch, el preview sale de la copia que la lleva.
-                            let scaled = (wants_preview && !comp.shows_twitch_alert()).then_some(preview_size[i]);
+                            let scaled = (wants_preview && !variant).then_some(preview_size[i]);
                             let enqueued = time_stage(profile, &mut program, || {
-                                submit_scene(comp, shown, from, wall_ms, Target::Program, scaled)
+                                submit_scene(comp, shown, from, wall_ms, Target::Program, scaled, twitch_only)
                             });
-                            submitted[i] = match enqueued {
-                                Some((pending, fallback_layers)) => {
-                                    Submitted::Program { pending, fallback_layers, wants_preview }
-                                }
-                                None => Submitted::ProgramFailed { wants_preview },
+                            let (pending, fallback_layers) = match enqueued {
+                                Some((pending, layers)) => (Some(pending), layers),
+                                None => (None, None),
                             };
+                            submitted[i] = Submitted::Program { pending, fallback_layers, wants_preview };
                         } else if wants_preview && let Some(out) = shown_output(&twitch_outputs[i], &outputs[i]) {
                             let (w, h) = preview_size[i];
+                            if super::compositor::direct_preview(out, w, h) {
+                                new_preview[i] = Some(out.clone());
+                                continue;
+                            }
                             let layer = comp.full_layer(out.clone(), 1.0);
                             if let Some(pending) = time_stage(profile, &mut preview, || {
                                 comp.submit_frame(&[layer], Target::Preview(w, h), None)
@@ -2011,9 +2113,12 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                         outputs[i] = None;
                         twitch_outputs[i] = None;
                         let target = Target::Preview(preview_size[i].0, preview_size[i].1);
-                        if let Some((pending, _)) = time_stage(profile, &mut preview, || {
-                            submit_scene(comp, shown, from, wall_ms, target, None)
+                        if let Some((pending, layers)) = time_stage(profile, &mut preview, || {
+                            submit_scene(comp, shown, from, wall_ms, target, None, false)
                         }) {
+                            if let Some(layers) = layers {
+                                comp.recycle_layers(layers);
+                            }
                             submitted[i] = Submitted::PreviewOnly(pending);
                         }
                     }
@@ -2033,14 +2138,18 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 match sub {
                     Submitted::None => {}
                     Submitted::Program { pending, fallback_layers, wants_preview } => {
-                        let completed = time_stage(profile, &mut program, || comp.complete_render(pending))
+                        let completed = pending
+                            .and_then(|pending| time_stage(profile, &mut program, || comp.complete_render(pending)))
                             .or_else(|| {
-                                fallback_layers.and_then(|layers| {
+                                fallback_layers.as_deref().and_then(|layers| {
                                     time_stage(profile, &mut program, || {
-                                        comp.render(&layers, Target::Program).map(|f| (f, None))
+                                        comp.render(layers, Target::Program).map(|f| (f, None))
                                     })
                                 })
                             });
+                        if let Some(layers) = fallback_layers {
+                            comp.recycle_layers(layers);
+                        }
                         if let Some((output, scaled)) = completed {
                             outputs[i] = Some(output);
                             new_preview[i] = scaled;
@@ -2057,30 +2166,19 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                         if let (Some(twitch), Some(out)) = (twitch, &outputs[i])
                             && (wants_preview || (for_twitch && !twitch.preview_only))
                         {
-                            let mut layers = Vec::with_capacity(twitch.layers.len() + 1);
-                            layers.push(comp.full_layer(out.clone(), 1.0));
-                            layers.extend(twitch.layers);
+                            let mut layers = twitch.layers;
+                            layers.insert(0, comp.full_layer(out.clone(), 1.0));
                             let scaled = wants_preview.then_some(preview_size[i]);
                             let variant = time_stage(profile, &mut program, || {
                                 comp.render_frame(&layers, Target::Program, scaled)
                             });
+                            comp.recycle_alert_layers(layers);
                             if let Some((variant, scaled)) = variant {
                                 twitch_outputs[i] = Some((variant, twitch.preview_only));
                                 new_preview[i] = scaled.or(new_preview[i].take());
                             }
                         }
                         if wants_preview && new_preview[i].is_none() && let Some(out) = shown_output(&twitch_outputs[i], &outputs[i]) {
-                            let (w, h) = preview_size[i];
-                            new_preview[i] = time_stage(profile, &mut preview, || comp.render_preview_from_output(out, w, h));
-                        }
-                    }
-                    Submitted::ProgramFailed { wants_preview } => {
-                        render_failures += 1;
-                        if render_failures.is_power_of_two() {
-                            log::warn!("La composición del lienzo {canvas:?} falló ({render_failures} veces)");
-                        }
-                        comp.take_twitch_layers();
-                        if wants_preview && let Some(out) = shown_output(&twitch_outputs[i], &outputs[i]) {
                             let (w, h) = preview_size[i];
                             new_preview[i] = time_stage(profile, &mut preview, || comp.render_preview_from_output(out, w, h));
                         }
@@ -2114,6 +2212,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if transition_ended {
             for comp in &comps {
                 comp.finish_transition();
+            }
+        }
+        for (dirty, updated) in preview_dirty.iter_mut().zip(&new_preview) {
+            if updated.is_some() {
+                *dirty = false;
             }
         }
         let preview_removed = [0, 1].map(|i| was_preview[i] && !preview_target[i]);
@@ -2197,6 +2300,9 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
         cfg.output.record_dir = files.path().to_str().unwrap().to_owned();
         cfg.output.record_quality = RecordQuality::High;
         cfg.output.record_codec = codec;
+        // Un Intel sin HEVC por hardware graba en H.264.
+        let hevc = codec == RecordCodec::Hevc && crate::engine::video_encoder::hevc_available();
+        let expected_kind = if hevc { expected_kind } else { EncoderKind::H264Hardware };
 
         let (engine, _preview) = Engine::new(&cfg);
         let path = engine.start_record(&cfg).unwrap();
@@ -2206,14 +2312,18 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
             assert!(session.pipelines[0].is_none(), "no crea pipeline de emisión sólo por grabar");
             let rec = session.recording.as_ref().expect("codificador dedicado de grabación");
             assert_eq!(rec.kind, expected_kind);
-            assert_eq!(rec.info.hevc, codec == RecordCodec::Hevc);
+            assert_eq!(rec.info.hevc, hevc);
             assert_eq!(rec.info.video_kbps, RecordQuality::High.bitrate_kbps(1280, 720, 30).unwrap());
             assert!(rec.info.video_kbps > cfg.output.video_bitrate_kbps);
             assert!(rec.governor.is_none(), "el bitrate dinámico de red no debe degradar la grabación");
         }
         let stats = engine.stats();
         assert!(stats.encoders.iter().any(|e| e.detail.as_deref() == Some("Grabación") && e.kind == expected_kind));
-        std::thread::sleep(Duration::from_millis(200));
+        let until = Instant::now() + Duration::from_secs(5);
+        while engine.stats().frames_encoded < 2 {
+            assert!(Instant::now() < until, "la grabación no produjo dos fotogramas a tiempo");
+            std::thread::sleep(Duration::from_millis(3));
+        }
         engine.stop_record();
         engine.wait_for_outputs();
         assert!(engine.inner.session.lock().is_none(), "al parar la grabación se suelta la sesión");
@@ -2274,6 +2384,46 @@ fn repeated_publications_release_native_sessions() {
 
 #[cfg(test)]
 #[test]
+fn eco_preview_follows_the_program_grid() {
+    for fps in crate::config::FRAME_RATES {
+        let ticks = (0..u64::from(fps)).filter(|&i| preview_tick(i, fps)).collect::<Vec<_>>();
+        assert_eq!(ticks.len(), fps.min(30) as usize);
+        assert!(ticks.windows(2).all(|pair| pair[1] - pair[0] <= 2));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn masks_sleep_only_when_all_views_are_covered() {
+    let size = (128, 72);
+    let mut scene = Scene::new("Cámara");
+    let mut camera = Source::new("Cámara", SourceKind::Camera { device_id: "1".into() }, size);
+    camera.effects.remove_background = true;
+    camera.set_layout(Canvas::Vertical, camera.layout(Canvas::Main));
+    let mut cover = Source::new("Fondo", SourceKind::Color { rgb: 0 }, size);
+    let mut hidden = cover.layout(Canvas::Main);
+    hidden.visible = false;
+    cover.set_layout(Canvas::Vertical, hidden);
+    scene.sources.extend([camera, cover]);
+    let mask = Arc::<MaskedSlot>::default();
+    let slot = CaptureSlot { raw: Arc::default(), mask: Some(mask.clone()) };
+    let slots = HashMap::from([(CaptureKey::Camera("1".into()), slot)]);
+    let mut scene = Arc::new(scene);
+    let covered = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
+    assert!(!mask.needed());
+    let vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
+    assert!(mask.needed());
+    Arc::make_mut(&mut scene).sources.pop();
+    let revealed = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
+    drop(vertical);
+    assert!(mask.needed());
+    drop(revealed);
+    assert!(!mask.needed());
+    drop(covered);
+}
+
+#[cfg(test)]
+#[test]
 fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     use super::sys::{BufferPool, ColorMatrix};
     use objc2_core_video::kCVPixelFormatType_32BGRA;
@@ -2295,6 +2445,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: Some(mask.clone()) })]);
     let mut main = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
     let mut vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 2);
     let frame = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame.clone());
     assert!(main.changed(0) && vertical.changed(0), "hasta la primera máscara ambos usan el original");
@@ -2305,6 +2456,10 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     assert!(main.changed(0) && !vertical.changed(0));
     mask.publish(frame.clone(), frame);
     assert!(!main.changed(0) && vertical.changed(0));
+    drop(main);
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 1);
+    drop(vertical);
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 0);
 }
 
 #[cfg(test)]
@@ -2322,6 +2477,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     let mut scene = Arc::new(scene);
     let mut render = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
     let frame = |w| BufferPool::new(w, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 0);
     raw.publish(frame(16));
     assert!(render.changed(0));
     raw.publish(frame(16));
@@ -2333,6 +2489,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     assert!(render.changed(0));
     raw.publish(frame(24));
     assert!(render.changed(0), "la transparencia vuelve a mostrar la captura");
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(test)]
@@ -2533,8 +2690,11 @@ fn live_keeps_captures_of_other_scenes_open() {
     engine.set_scenes(&cfg.scenes);
     engine.set_scene(&cfg.scenes[0]);
     assert_eq!(open(), [CaptureKey::Window(1), CaptureKey::Window(2)]);
+    let standby = |id| engine.inner.captures.lock()[&CaptureKey::Window(id)].slot.standby.load(Ordering::Relaxed);
+    assert!(!standby(1) && standby(2));
     engine.set_scene(&cfg.scenes[1]);
     assert_eq!(open(), [CaptureKey::Window(1), CaptureKey::Window(2)]);
+    assert!(!standby(2), "la nueva escena se acelera al entrar");
     engine.stop_stream();
     while engine.in_transition() {
         std::thread::sleep(Duration::from_millis(10));

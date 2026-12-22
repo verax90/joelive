@@ -23,13 +23,14 @@
 
 ## Features
 
-- **Multistream** to YouTube, Twitch, Kick, Instagram, TikTok, X or any RTMP server. Encoded once, sent everywhere; a dropped destination reconnects on its own.
+- **Multistream** to YouTube, Twitch, Kick, Instagram, TikTok, X, Facebook, LinkedIn or any RTMP server. Encoded once, sent everywhere; a dropped destination reconnects on its own.
 - **Horizontal and vertical at the same time**: a second 9:16 canvas with its own layout for TikTok, Instagram and YouTube Shorts.
 - **Twitch and YouTube built in**: sign in and the stream key sets itself. Both chats in one panel, stream title and category without leaving the app, Twitch Enhanced Broadcasting.
 - **Sources**: screen, window, camera, mic, images, video, text, countdowns, web pages and on-screen chat.
 - **Camera background removal** without a green screen, on the Neural Engine.
 - **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
 - **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
+- **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Midulive on it, showing what's new since the version you had. Never in the middle of a stream.
 - In **English and Spanish**.
 
 ## Light by design
@@ -49,11 +50,22 @@ Video never touches the CPU: capture, compositing (Metal), preview and hardware 
 
 ## Install
 
-1. Download the latest `Midulive-…-macos-arm64.zip` from [Releases](https://github.com/midudev/midulive/releases/latest).
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask midudev/tap/midulive
+```
+
+Or by hand:
+
+1. Download the latest `Midulive-…-macos-arm64.zip` (Apple Silicon) or `Midulive-…-macos-x86_64.zip` (Intel, beta) from [Releases](https://github.com/midudev/midulive/releases/latest).
 2. Unzip it and move **Midulive** to Applications.
 3. Open it, add your stream keys in **Settings → Stream** (`⌘,`) and hold **Start Streaming**.
 
-Requires macOS 14 or later on Apple Silicon.
+Requires macOS 15 or later. On macOS 14, use [Midulive 0.4.0](https://github.com/midudev/midulive/releases/tag/v0.4.0).
+
+> [!WARNING]
+> The Intel version is a **beta**. So far it has only been tested with Rosetta on Apple Silicon, not on a real Intel Mac. Record a test before going live and [report any problem](https://github.com/midudev/midulive/issues). Without a hardware encoder it falls back to the CPU, and background removal is heavier because there is no Neural Engine.
 
 ## Build from source
 

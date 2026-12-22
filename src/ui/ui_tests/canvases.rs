@@ -170,6 +170,17 @@ fn preflight_lists_what_to_fix() {
     kick.enabled = true;
     let problems = preflight_problems(&config, true, &[]);
     assert_eq!(problems, ["Kick: falta la clave de emisión."]);
+
+    config.destinations.iter_mut().for_each(|d| d.enabled = false);
+    let linkedin = config.destinations.iter_mut().find(|d| d.platform == Platform::LinkedIn).unwrap();
+    (linkedin.enabled, linkedin.key) = (true, "clave".into());
+    (config.video.width, config.video.height, config.video.fps) = (1920, 1080, 30);
+    assert_eq!(preflight_problems(&config, true, &[]), ["LinkedIn: falta la URL del servidor."], "cambia con cada evento");
+    let linkedin = config.destinations.iter_mut().find(|d| d.platform == Platform::LinkedIn).unwrap();
+    linkedin.server = "rtmps://servidor:2935/live/1".into();
+    assert!(preflight_problems(&config, true, &[]).is_empty());
+    config.video.fps = 60;
+    assert!(preflight_problems(&config, true, &[])[0].contains("30 fps"), "LinkedIn no admite 60 fps");
 }
 
 #[test]

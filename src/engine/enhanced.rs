@@ -89,6 +89,38 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
     plan(config, key, canvases)
 }
 
+/// La GPU que se declara a Twitch. En Apple Silicon es la del chip (0x106b es
+/// Apple); en un Mac Intel, la que compone, con su fabricante.
+fn gpu_info(cpu: &str) -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    let gpu = if cfg!(target_arch = "aarch64") { None } else { platform::metal::default_gpu() };
+    // Joelive: en Linux todavía no hay Enhanced Broadcasting ni Metal.
+    #[cfg(not(target_os = "macos"))]
+    let gpu: Option<platform::cg::Gpu> = None;
+    let (model, vendor, memory) = match &gpu {
+        Some(gpu) => (gpu.name.as_str(), gpu_vendor(&gpu.name), if gpu.unified_memory { 0 } else { gpu.memory }),
+        None => (cpu, 0x106b, 0),
+    };
+    json!({
+        "model": model,
+        "vendor_id": vendor,
+        "device_id": 0,
+        "dedicated_video_memory": memory,
+        "shared_system_memory": 0,
+        "driver_version": null,
+    })
+}
+
+/// Identificador PCI del fabricante, por el nombre que da Metal a la GPU.
+fn gpu_vendor(name: &str) -> u32 {
+    match name.split_whitespace().next() {
+        Some("Intel" | "Intel(R)") => 0x8086,
+        Some("AMD" | "ATI" | "Radeon") => 0x1002,
+        Some("NVIDIA") => 0x10de,
+        _ => 0x106b,
+    }
+}
+
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
@@ -100,7 +132,6 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
         let info = objc2_foundation::NSProcessInfo::processInfo();
         let version = info.operatingSystemVersion();
         let release = match version.majorVersion {
-            14 => "Sonoma",
             15 => "Sequoia",
             26 => "Tahoe",
             _ => "unknown",
@@ -114,7 +145,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
         "client": {
             "name": "joelive",
             "version": env!("CARGO_PKG_VERSION"),
-            "supported_codecs": ["h264", "h265"],
+            "supported_codecs": if super::video_encoder::hevc_available() { &["h264", "h265"][..] } else { &["h264"] },
         },
         "capabilities": {
             "cpu": {
@@ -135,15 +166,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
                 "arm": cfg!(target_arch = "aarch64"),
                 "armEmulation": false,
             },
-            // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
-            "gpu": [{
-                "model": cpu,
-                "vendor_id": 0x106b,
-                "device_id": 0,
-                "dedicated_video_memory": 0,
-                "shared_system_memory": 0,
-                "driver_version": null,
-            }],
+            "gpu": [gpu_info(&cpu)],
         },
         "preferences": {
             "maximum_aggregate_bitrate": null,

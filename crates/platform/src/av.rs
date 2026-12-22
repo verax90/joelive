@@ -7,8 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
     AVAsset, AVAssetReader, AVAssetReaderAudioMixOutput, AVAssetReaderOutput, AVAssetReaderStatus,
-    AVAssetReaderTrackOutput, AVAssetReaderVideoCompositionOutput, AVAssetTrack, AVMediaTypeAudio, AVMediaTypeVideo,
-    AVURLAsset, AVVideoComposition,
+    AVAssetReaderTrackOutput, AVAssetReaderVideoCompositionOutput, AVAssetTrack, AVURLAsset, AVVideoComposition,
 };
 use objc2_core_foundation::{CGAffineTransform, CGSize};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags, CMTimeRange, kCMTimePositiveInfinity};
@@ -47,8 +46,7 @@ impl Asset {
     }
 
     fn tracks(&self, video: bool) -> Option<Retained<NSArray<AVAssetTrack>>> {
-        // SAFETY: constantes inmutables del framework.
-        let media = unsafe { if video { AVMediaTypeVideo } else { AVMediaTypeAudio } }?;
+        let media = crate::capture::media_type(video)?;
         #[allow(deprecated)] // La variante asíncrona no aporta nada en un hilo propio.
         // SAFETY: recurso y tipo de medio válidos.
         let tracks = unsafe { self.0.tracksWithMediaType(media) };
@@ -185,10 +183,6 @@ fn next(reader: &AVAssetReader, output: &Option<Retained<AVAssetReaderOutput>>) 
 impl Reader {
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
-    }
-
-    pub fn has_video(&self) -> bool {
-        self.video.is_some()
     }
 
     /// Siguiente fotograma (`None` al acabar o sin vídeo).

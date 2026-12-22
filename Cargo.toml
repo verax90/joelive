@@ -59,9 +59,9 @@ wgpu = "30.0.2"
 members = ["crates/platform", "crates/platform-linux"]
 exclude = ["vendor"]
 
-# GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):
-# registrar los elementos enfocables ya no reordena un árbol en cada frame.
+# Parches locales del renderizador y la interfaz (ver vendor/*/MIDULIVE.md).
 [patch.crates-io]
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre = { path = "vendor/gpui-pre" }
 # Zoom de la interfaz en Wayland (ver vendor/gpui-pre-linux/JOELIVE.md).
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
@@ -88,3 +88,6 @@ strip = true
 [dev-dependencies]
 # test-support directo sobre GPUI (la feature equivalente de gpui-kit arrastra un backend incompatible).
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-pre-apple = { version = "=0.3.12", features = ["test-support"] }

@@ -6,12 +6,13 @@
 use super::clipboard::{self, Clip};
 use super::dialogs;
 use super::history::{self, History};
-use super::palette;
+use super::{lucide, palette};
 use super::settings;
 use super::chat::Chat;
 use super::live_panel::LivePanel;
 use super::meters::{self, Meters};
 use super::twitch::Twitch;
+use super::update::Updater;
 use super::youtube::YouTube;
 use super::{CopyItem, PasteItem, Redo, Undo};
 use super::{
@@ -172,6 +173,8 @@ pub struct MainView {
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
+    pub updater: Entity<Updater>,
     /// Mensaje del chat que se muestra ahora en el directo.
     pub chat_highlight: Option<crate::config::ChatHighlight>,
     /// Lienzo que se edita en el preview (ver `editing_canvas`).
@@ -293,7 +296,8 @@ impl MainView {
         let weak = cx.weak_entity();
         let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config.ui, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
-        let youtube = cx.new(|_| YouTube::new(weak, chat.clone()));
+        let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone()));
+        let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
         let live_signal = cx.new(|_| Ticker);
@@ -323,6 +327,7 @@ impl MainView {
             chat,
             twitch,
             youtube,
+            updater,
             chat_highlight: None,
             editing: Canvas::Main,
             viewers: Viewers::default(),
@@ -492,6 +497,7 @@ impl MainView {
             self.engine.set_scene(self.config.active_scene());
         }
         self.engine.set_preview_canvases(self.shown_canvases());
+        self.refresh_chat_feed(cx);
         self.drag = None;
         self.dirty = true;
         cx.notify();
@@ -521,8 +527,8 @@ impl MainView {
         let streaming = self.engine.is_streaming();
         if on {
             if !dest.is_configured() {
-                // Sin clave no se puede activar: se abre directamente la configuración.
-                settings::open(self, window, cx);
+                // Sin clave no se puede activar: se abre su configuración, desplegada.
+                settings::open_destination(self, id, window, cx);
                 return;
             }
             if dest.needs_vertical() && !self.config.vertical.enabled {
@@ -657,6 +663,14 @@ impl MainView {
 
     // ----- cambios -----
 
+    // La escena puede cambiar dentro de una actualización del propio chat.
+    fn refresh_chat_feed(&self, cx: &mut Context<Self>) {
+        let chat = self.chat.downgrade();
+        cx.defer(move |cx| {
+            chat.update(cx, |chat, _| chat.update_feeds()).ok();
+        });
+    }
+
     /// Tras modificar la escena activa: actualiza el motor, lo apunta en el
     /// historial de deshacer y marca para guardar.
     pub fn scene_changed(&mut self, cx: &mut Context<Self>) {
@@ -665,6 +679,7 @@ impl MainView {
         self.history.record(&self.config.scenes, self.config.active_scene, true);
         self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
+        self.refresh_chat_feed(cx);
         self.dirty = true;
         cx.notify();
     }
@@ -971,6 +986,20 @@ impl MainView {
         cx.refresh_windows();
     }
 
+    /// Ajustes → General: los avisos de macOS no salen en las capturas.
+    pub fn set_hide_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.hide_notifications = on;
+        self.engine.set_hide_notifications(on);
+        self.settings_changed(cx);
+    }
+
+    /// Ajustes → General: buscar versiones nuevas de la app.
+    pub fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.check_updates = on;
+        self.updater.update(cx, |u, cx| u.set_auto(on, cx));
+        self.settings_changed(cx);
+    }
+
     pub fn set_mouse_action(&mut self, button: i64, action: MouseAction, cx: &mut Context<Self>) {
         if let Some(binding) = self.config.mouse_buttons.iter_mut().find(|b| b.button == button) {
             binding.action = action;
@@ -1166,6 +1195,21 @@ impl MainView {
         Some(result)
     }
 
+    /// Cambia la fuente guardada (`source_mut`). Sólo si `change` devuelve
+    /// `true` cuenta como cambio de la escena (deshacer, motor, guardar).
+    pub fn change_source(&mut self, id: u64, cx: &mut Context<Self>, change: impl FnOnce(&mut Source) -> bool) {
+        if self.source_mut(id).is_some_and(change) {
+            self.scene_changed(cx);
+        }
+    }
+
+    /// Como `change_source`, pero en el lienzo que se edita (`edit_source`).
+    pub fn change_source_view(&mut self, id: u64, cx: &mut Context<Self>, change: impl FnOnce(&mut Source) -> bool) {
+        if self.edit_source(id, change) == Some(true) {
+            self.scene_changed(cx);
+        }
+    }
+
     /// Vuelve a abrir la captura de una fuente (p. ej. recargar una página web).
     pub fn reload_source(&mut self, id: u64) {
         if let Some(source) = self.config.active_scene().sources.iter().find(|s| s.id == id) {
@@ -1212,23 +1256,20 @@ impl MainView {
 
     fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
-        let moved = self.edit_source(id, |source| {
+        self.change_source_view(id, cx, |source| {
             if !source.locked {
                 source.x += dx;
                 source.y += dy;
             }
             !source.locked
         });
-        if moved == Some(true) {
-            self.scene_changed(cx);
-        }
     }
 
     /// Ajusta la fuente al lienzo respetando su proporción nativa.
     pub fn fit_to_canvas(&mut self, id: u64, cx: &mut Context<Self>) {
         let (cw, ch) = (self.canvas().0 as f32, self.canvas().1 as f32);
         let native = self.engine.native_size(id);
-        let fitted = self.edit_source(id, |source| {
+        self.change_source_view(id, cx, |source| {
             // Con recorte se ajusta la parte visible, no la imagen completa.
             let (nw, nh) = native.map(|n| source.crop.visible(n)).unwrap_or((source.w.max(1.), source.h.max(1.)));
             let scale = (cw / nw).min(ch / nh);
@@ -1236,21 +1277,17 @@ impl MainView {
             source.h = (nh * scale).round();
             source.x = ((cw - source.w) / 2.).round();
             source.y = ((ch - source.h) / 2.).round();
+            true
         });
-        if fitted.is_some() {
-            self.scene_changed(cx);
-        }
     }
 
     pub fn center_source(&mut self, id: u64, cx: &mut Context<Self>) {
         let (cw, ch) = (self.canvas().0 as f32, self.canvas().1 as f32);
-        let centered = self.edit_source(id, |source| {
+        self.change_source_view(id, cx, |source| {
             source.x = ((cw - source.w) / 2.).round();
             source.y = ((ch - source.h) / 2.).round();
+            true
         });
-        if centered.is_some() {
-            self.scene_changed(cx);
-        }
     }
 
     // ----- cuenta atrás -----
@@ -1318,31 +1355,25 @@ impl MainView {
 
     /// Devuelve la caja de la cuenta atrás a su tamaño real (1:1), sin moverle el centro.
     pub fn countdown_actual_size(&mut self, id: u64, cx: &mut Context<Self>) {
-        let resized = self.edit_source(id, |source| {
+        self.change_source_view(id, cx, |source| {
             let SourceKind::Countdown(countdown) = &source.kind else { return false };
             let Some((w, h)) = compositor::countdown_size(countdown) else { return false };
             let (cx_, cy_) = (source.x + source.w / 2., source.y + source.h / 2.);
             source.set_rect(((cx_ - w / 2.).round(), (cy_ - h / 2.).round(), w, h));
             true
         });
-        if resized == Some(true) {
-            self.scene_changed(cx);
-        }
     }
 
     /// Recorta una fuente manteniendo en su sitio lo que ya se veía.
     pub fn set_crop(&mut self, id: u64, crop: Crop, cx: &mut Context<Self>) {
         let native = self.engine.native_size(id);
-        let changed = self.edit_source(id, |source| {
+        self.change_source_view(id, cx, |source| {
             let changed = source.kind.supports_crop() && source.crop != crop;
             if changed {
                 source.set_crop(crop, native);
             }
             changed
         });
-        if changed == Some(true) {
-            self.scene_changed(cx);
-        }
     }
 
     // ----- interacción con el preview (coordenadas de lienzo) -----
@@ -1674,6 +1705,10 @@ impl Shell {
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        let updater = main.read(cx).updater.clone();
+        updater.update(cx, |u, cx| u.start(handle, cx));
+        // Desde el menú, también con el foco en un diálogo.
+        App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         let _subs = vec![
@@ -1724,10 +1759,10 @@ impl Shell {
             cx.spawn_in(window, async move |_, cx| {
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
                 main.update_in(cx, |m, window, cx| {
-                    if args.iter().any(|a| a == "--stream") {
+                    if crate::flag(&args, "--stream") {
                         m.toggle_stream(window, cx);
                     }
-                    if args.iter().any(|a| a == "--record") {
+                    if crate::flag(&args, "--record") {
                         m.toggle_record(window, cx);
                     }
                     if let Some(arg) = args.iter().find(|a| a.starts_with("--settings")) {
@@ -2082,13 +2117,17 @@ fn clamp_dock_height(saved: f32, window_height: f32) -> f32 {
 
 struct TopBar {
     main: Entity<MainView>,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
 }
 
 impl TopBar {
     fn new(main: Entity<MainView>, cx: &mut Context<Self>) -> Self {
-        let live = main.read(cx).live_signal.clone();
-        let _subs = [cx.observe(&main, |_, _, cx| cx.notify()), cx.observe(&live, |_, _, cx| cx.notify())];
+        let (live, updater) = main.read_with(cx, |m, _| (m.live_signal.clone(), m.updater.clone()));
+        let _subs = [
+            cx.observe(&main, |_, _, cx| cx.notify()),
+            cx.observe(&live, |_, _, cx| cx.notify()),
+            cx.observe(&updater, |_, _, cx| cx.notify()),
+        ];
         Self { main, _subs }
     }
 }
@@ -2136,6 +2175,7 @@ impl Render for TopBar {
                 h_flex()
                     .gap_2()
                     .pr_3()
+                    .children(super::update::button(&m.updater, m.is_live(), cx))
                     .when(stats.streaming, |el| {
                         el.child(badge(trf!("EN VIVO  {}", "LIVE  {}", format_clock(stats.stream_secs)), palette::live()))
                     })
@@ -3097,10 +3137,6 @@ fn tool(id: &'static str, icon: impl Into<Icon>, tip: &'static str) -> Button {
 }
 
 /// Icono del set Lucide incluido en gpui-kit que no tiene variante en `IconName`.
-pub(crate) fn lucide(name: &'static str) -> Icon {
-    Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
-}
-
 /// Opción de menú contextual que actúa sobre `MainView`.
 fn menu_item(
     main: &WeakEntity<MainView>,
@@ -3212,6 +3248,14 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
             problems.push(trf!(
                 "{} no admite HEVC: elige H.264 en Ajustes → Salida.",
                 "{} doesn't support HEVC: choose H.264 in Settings → Output.",
+                dest.name
+            ));
+        }
+        let size = config.canvas_size(config.dest_canvas(dest));
+        if let Some(limits) = dest.platform.video_limits_exceeded(size, config.video.fps) {
+            problems.push(trf!(
+                "{} sólo admite vídeo {limits}: cámbialo en Ajustes → Vídeo.",
+                "{} only takes {limits} video: change it in Settings → Video.",
                 dest.name
             ));
         }
@@ -3383,7 +3427,10 @@ impl Dock {
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))
-                    .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
+                    // En Linux todavía no hay motor web que las pinte.
+                    .when(!cfg!(target_os = "linux"), |menu| {
+                        menu.item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
+                    })
             },
         );
         let actions = h_flex()
@@ -3485,10 +3532,10 @@ impl Dock {
                         .icon(if source.locked { AppIcon::Lock.icon() } else { AppIcon::Unlock.icon() })
                         .tooltip(if source.locked { tr("Desbloquear", "Unlock") } else { tr("Bloquear posición", "Lock position") })
                         .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
-                            if let Some(s) = m.source_mut(id) {
+                            m.change_source(id, cx, |s| {
                                 s.locked = !s.locked;
-                                m.scene_changed(cx);
-                            }
+                                true
+                            })
                         })),
                 )
                 .child(
@@ -3498,9 +3545,10 @@ impl Dock {
                         .icon(if visible { IconName::Eye } else { IconName::EyeOff })
                         .tooltip(if visible { tr("Ocultar", "Hide") } else { tr("Mostrar", "Show") })
                         .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
-                            if m.edit_source(id, |s| s.visible = !s.visible).is_some() {
-                                m.scene_changed(cx);
-                            }
+                            m.change_source_view(id, cx, |s| {
+                                s.visible = !s.visible;
+                                true
+                            })
                         })),
                 )
                 .context_menu({
@@ -3521,19 +3569,13 @@ impl Dock {
         let segments = meters::segments(db);
         let last = segments.len().saturating_sub(1);
         h_flex().size_full().children(segments.into_iter().enumerate().map(|(i, (width, from, to))| {
-            let (from, to) = (from.opacity(alpha), to.opacity(alpha));
-            let fill: Background = if from == to {
-                from.into()
-            } else {
-                linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
-            };
             div()
                 .h_full()
                 .w(relative(width))
                 .flex_none()
                 .when(i == 0, |d| d.rounded_l_full())
                 .when(i == last, |d| d.rounded_r_full())
-                .bg(fill)
+                .bg(meters::segment_fill(from.opacity(alpha), to.opacity(alpha)))
         }))
     }
 
@@ -3764,6 +3806,7 @@ impl Dock {
             && canvas == Canvas::Main
             && m.config.output.encoder.is_hevc()
             && !dest.platform.supports_hevc();
+        let video_limits = dest.platform.video_limits_exceeded(m.config.canvas_size(canvas), m.config.video.fps);
         let over_bitrate = !enhanced && m.config.canvas_bitrate(canvas) > dest.platform.max_bitrate_kbps();
         let (status, status_color, detail): (String, Hsla, Option<String>) = match stat.and_then(|s| Some((s, s.state.clone()?))) {
             Some((s, DestState::Live)) => {
@@ -3812,6 +3855,9 @@ impl Dock {
             }
             None if hevc_unsupported && dest.enabled => {
                 (tr("No admite HEVC: usa H.264", "No HEVC support: use H.264").into(), palette::warn(), None)
+            }
+            None if let Some(limits) = video_limits && dest.enabled => {
+                (trf!("Sólo admite {limits}", "Only takes {limits}"), palette::warn(), None)
             }
             None if over_bitrate && dest.enabled => (
                 trf!(
@@ -4304,13 +4350,11 @@ fn fps_status(main: &Entity<MainView>, cx: &App) -> Div {
     let m = main.read(cx);
     let video = m.config.video.clone();
     let live = m.is_live();
-    // Mismo criterio que el bucle de render (`engine::core`): sin emitir ni
-    // grabar, el modo ahorro deja el preview en 30 fps.
-    let eco = video.eco_preview && !live && video.fps > 30;
+    let eco = video.eco_preview && video.fps > 30;
     let tooltip = if eco {
         trf!(
-            "Preview en modo ahorro: 30 fps mientras no emites ni grabas.\nLa emisión y la grabación van a {} fps. Haz clic para cambiarlo.",
-            "Eco preview: 30 fps while you're not streaming or recording.\nThe stream and the recording run at {} fps. Click to change it.",
+            "Preview en modo ahorro: hasta 30 fps.\nLa emisión y la grabación van a {} fps. Haz clic para cambiarlo.",
+            "Eco preview: up to 30 fps.\nThe stream and the recording run at {} fps. Click to change it.",
             video.fps
         )
     } else if live {
@@ -4425,13 +4469,8 @@ fn paint_meter_levels(window: &mut Window, slots: &[Option<(Bounds<Pixels>, Boun
             let mut x = track.origin.x;
             for (i, (fraction, from, to)) in segments.into_iter().enumerate() {
                 let w = px(width * fraction);
-                let background: Background = if from == to {
-                    from.into()
-                } else {
-                    linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
-                };
                 let bounds = Bounds { origin: point(x, track.origin.y), size: size(w, track.size.height) };
-                window.paint_quad(quad(bounds, background, i == 0, i == last));
+                window.paint_quad(quad(bounds, meters::segment_fill(from, to), i == 0, i == last));
                 x += w;
             }
         });

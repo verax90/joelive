@@ -2,8 +2,9 @@
 # Compila en release, genera dist/Midulive.app y lo instala en /Applications.
 #
 # La firma usa siempre el mismo certificado para que macOS conserve los permisos
-# (cámara, micrófono, grabación de pantalla) entre versiones. Por defecto toma la
-# primera identidad de firma del llavero; MIDULIVE_SIGN_IDENTITY permite elegir otra.
+# (cámara, micrófono, grabación de pantalla) entre versiones. Por defecto toma el
+# «Developer ID Application» del llavero o, si no hay, la primera identidad de firma;
+# MIDULIVE_SIGN_IDENTITY permite elegir otra.
 # Con firma ad-hoc (sin certificado) los permisos se pierden en cada compilación.
 #
 # Nunca cambia el bundle con Midulive abierta: macOS comprueba la firma de una app
@@ -13,6 +14,7 @@
 #
 #   ./scripts/bundle.sh              compila, firma e instala
 #   ./scripts/bundle.sh --no-install sólo genera dist/Midulive.app
+#   ./scripts/bundle.sh --intel      sólo genera dist/x86_64/Midulive.app, para Mac Intel (beta)
 #   ./scripts/bundle.sh --pending    instala ya lo pendiente, si Midulive está cerrada
 set -eu
 cd "$(dirname "$0")/.."
@@ -110,14 +112,25 @@ esac
 
 INSTALL=1
 [ "${1:-}" = "--no-install" ] && INSTALL=0
+BINARY=target/release/midulive
 
-cargo build --release
+# El mínimo de los binarios es 14.0, no 15.0: en macOS 14 tienen que arrancar para
+# poder avisar (ver src/requirements.rs). Sin fijarlo, el de Intel saldría para 10.12.
+export MACOSX_DEPLOYMENT_TARGET=14.0
+if [ "${1:-}" = "--intel" ]; then
+	INSTALL=0
+	APP=dist/x86_64/Midulive.app
+	BINARY=target/x86_64-apple-darwin/release/midulive
+	cargo build --locked --release --target x86_64-apple-darwin
+else
+	cargo build --release
+fi
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/midulive "$APP/Contents/MacOS/midulive"
+cp "$BINARY" "$APP/Contents/MacOS/midulive"
 cp resources/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 [ -f resources/AppIcon.icns ] && cp resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -128,7 +141,11 @@ cp THIRD_PARTY_LICENSES.md "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 # La licencia y sus términos adicionales viajan también con la app (GPL-3.0, secciones 4 y 7).
 cp LICENSE NOTICE.md TRADEMARKS.md "$APP/Contents/Resources/"
 
-IDENTITY=${MIDULIVE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/^ *1) \([0-9A-F]\{40\}\) .*/\1/p')}
+# Con varias identidades, Developer ID Application primero: es la de las versiones
+# publicadas, así una compilación local y una release comparten permisos.
+IDENTITIES=$(security find-identity -v -p codesigning)
+DEVID=$(echo "$IDENTITIES" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application.*/\1/p' | head -1)
+IDENTITY=${MIDULIVE_SIGN_IDENTITY:-${DEVID:-$(echo "$IDENTITIES" | sed -n 's/^ *1) \([0-9A-F]\{40\}\) .*/\1/p')}}
 if [ -z "$IDENTITY" ]; then
 	echo "Aviso: no hay certificado de firma; se usa firma ad-hoc y macOS volverá a pedir los permisos." >&2
 	IDENTITY=-

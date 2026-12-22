@@ -75,6 +75,7 @@ enum TexKey {
     Camera(String),
     /// La cámara sin el fondo.
     Cutout(String),
+    Video(u64),
     Image(String),
     Text(String, u32, u32),
     /// La escena entrante de un fundido cruzado, pintada aparte.
@@ -595,6 +596,7 @@ impl GpuCompositor {
                     TexKey::Cutout(device_id.clone())
                 }
                 SourceKind::Camera { device_id } if frames.cameras.contains_key(device_id) => TexKey::Camera(device_id.clone()),
+                SourceKind::Video { .. } if frames.videos.contains_key(&source.id) => TexKey::Video(source.id),
                 SourceKind::Image { path } => {
                     self.ensure_image(path);
                     TexKey::Image(path.clone())
@@ -677,6 +679,10 @@ impl GpuCompositor {
         }
         for (id, frame) in &frames.cutouts {
             self.update_frame(TexKey::Cutout(id.clone()), frame);
+        }
+        self.textures.retain(|key, _| !matches!(key, TexKey::Video(id) if !frames.videos.contains_key(id)));
+        for (id, frame) in &frames.videos {
+            self.update_frame(TexKey::Video(*id), frame);
         }
         let full = [-1.0, 1.0, 1.0, -1.0];
         let whole = [0.0, 0.0, 1.0, 1.0];
@@ -1100,7 +1106,7 @@ mod tests {
             name: "joedoe".into(),
             color: 0x9146FF,
             text: text.into(),
-            emotes: vec![(at..at + 2, std::sync::Arc::from(emote.into_boxed_slice()))],
+            emotes: vec![(at..at + 2, std::sync::Arc::new(emote))],
             ..Default::default()
         };
         let mut scene = Scene::new("chat");
@@ -1221,7 +1227,7 @@ mod tests {
         // Un mensaje de verdad aparece; uno nuevo entra deslizándose desde abajo.
         let msg = |key: u64, text: &str| ChatMessage {
             platform: Platform::Twitch,
-            content: ChatHighlight { key, name: "joedoe".into(), color: 0x9146FF, text: text.into(), ..Default::default() },
+            content: std::sync::Arc::new(ChatHighlight { key, name: "joedoe".into(), color: 0x9146FF, text: text.into(), ..Default::default() }),
         };
         std::thread::sleep(FEED_STEP);
         let one = Frames { live: true, messages: Arc::new(vec![msg(1, "hola")]), ..Frames::default() };

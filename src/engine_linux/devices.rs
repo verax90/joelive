@@ -71,6 +71,43 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
     super::camera::list().into_iter().map(|c| DeviceInfo { id: c.path, name: c.name }).collect()
 }
 
+/// Una resolución de una cámara y las cadencias que da en ella.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraMode {
+    pub width: u32,
+    pub height: u32,
+    /// Rangos de fps (mínimo, máximo), sin repetir y de más a menos fps.
+    pub rates: Vec<(f64, f64)>,
+    /// Formatos con nombre legible (MJPEG, YUY2…), sin repetir.
+    pub pixel_formats: Vec<String>,
+}
+
+/// Lo que puede capturar una cámara y el modo que usa Joelive.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CameraModes {
+    /// De mayor a menor resolución.
+    pub modes: Vec<CameraMode>,
+    /// Modo en uso: ancho, alto y fps.
+    pub active: Option<(u32, u32, Option<f64>)>,
+}
+
+/// Modos de la cámara `device_id` (vacío: la primera).
+pub fn camera_modes(device_id: &str) -> CameraModes {
+    super::camera::modes(device_id)
+}
+
+/// fps legibles: «30», «29,97» o «59,94» (con coma o punto según el idioma).
+pub fn format_fps(rate: f64) -> String {
+    let rounded = rate.round();
+    let text = if (rate - rounded).abs() < 0.005 { format!("{rounded:.0}") } else { format!("{rate:.2}") };
+    if crate::i18n::is_english() { text } else { text.replace('.', ",") }
+}
+
+/// Un rango de fps legible: «60» o «1–30».
+pub fn format_fps_range((min, max): (f64, f64)) -> String {
+    if (max - min).abs() < 0.01 { format_fps(max) } else { format!("{}–{}", format_fps(min), format_fps(max)) }
+}
+
 /// Micrófonos (fuentes de audio de PipeWire que no son monitores de una salida).
 pub fn list_microphones() -> Vec<DeviceInfo> {
     if gst::init().is_err() {

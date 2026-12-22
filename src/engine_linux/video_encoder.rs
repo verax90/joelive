@@ -15,6 +15,11 @@ use gstreamer_app as gst_app;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// En Linux sólo se codifica en H.264 por ahora.
+pub fn hevc_available() -> bool {
+    false
+}
+
 /// Para qué hace falta un keyframe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyframeNeed {

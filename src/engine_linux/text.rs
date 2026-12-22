@@ -303,12 +303,12 @@ fn picture(bytes: &[u8], w: u32, h: u32) -> Option<Bitmap> {
 /// Un trozo del mensaje: una palabra o un emoji (con su imagen, si se puede leer).
 enum Piece {
     Word(String),
-    Emote(Option<std::sync::Arc<[u8]>>),
+    Emote(Option<std::sync::Arc<Vec<u8>>>),
 }
 
 /// Palabras y emojis del mensaje, en orden. Un emoji cuya imagen no se puede
 /// leer se queda como su texto; uno sin bytes todavía, como un hueco.
-fn pieces(text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)]) -> Vec<Piece> {
+fn pieces(text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)]) -> Vec<Piece> {
     let mut out = Vec::new();
     let words = |part: &str, out: &mut Vec<Piece>| out.extend(part.split_whitespace().map(|w| Piece::Word(w.to_string())));
     let mut at = 0;
@@ -332,7 +332,7 @@ fn initial(name: &str) -> Option<String> {
     Some(first.to_uppercase().collect())
 }
 
-type Emote = Option<std::sync::Arc<[u8]>>;
+type Emote = Option<std::sync::Arc<Vec<u8>>>;
 
 /// Un mensaje partido en líneas de como mucho `inner` píxeles: en cada línea,
 /// sus trozos (x, palabra pintada o emoji) y su ancho.
@@ -344,7 +344,7 @@ struct MessageLines {
 impl MessageLines {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)],
+        fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)],
         size: f32, family: Family<'_>, rgb: u32, inner: f32,
     ) -> Self {
         Self::after(fonts, cache, text, emotes, size, family, rgb, inner, 0.0)
@@ -353,7 +353,7 @@ impl MessageLines {
     /// Como `new`, pero la primera línea empieza en `lead` (detrás del nombre).
     #[allow(clippy::too_many_arguments)]
     fn after(
-        fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)],
+        fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, emotes: &[(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)],
         size: f32, family: Family<'_>, rgb: u32, inner: f32, lead: f32,
     ) -> Self {
         let (emote, space) = ((size * 1.35).round(), (size * 0.28).round());
@@ -658,7 +658,7 @@ pub fn sample_messages() -> Vec<crate::config::ChatMessage> {
     .zip(1..)
     .map(|((platform, name, color, text), key)| ChatMessage {
         platform,
-        content: ChatHighlight { key, name: name.into(), color, text: text.into(), ..Default::default() },
+        content: std::sync::Arc::new(ChatHighlight { key, name: name.into(), color, text: text.into(), ..Default::default() }),
     })
     .collect()
 }

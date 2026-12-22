@@ -1,13 +1,13 @@
 //! Diálogos: añadir fuente, selector de pantalla/ventana/cámara, propiedades y renombrar.
 
 use super::main_view::{Devices, MainView};
-use super::{AppIcon, palette, parse_hex_color};
+use super::{AppIcon, dropdown, palette, parse_hex_color, pick_path};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
+    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, Source, SourceKind,
     TwitchAlertStyle, now_ms,
 };
-use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
+use crate::engine::devices::{self, CameraModes, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
@@ -96,16 +96,10 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             edit_source(m, id, window, cx);
         }
         NewSource::Image => {
-            let paths = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some(tr("Añadir imagen", "Add image").into()),
-            });
+            let path = pick_path(cx, false, tr("Añadir imagen", "Add image"));
             cx.spawn(async move |this, cx| {
-                let Ok(Ok(Some(paths))) = paths.await else { return };
-                let Some(path) = paths.into_iter().next() else { return };
-                let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(tr("Imagen", "Image").into());
+                let Some(path) = path.await else { return };
+                let name = name_from_file(&path, tr("Imagen", "Image"));
                 let kind = SourceKind::Image { path: path.to_string_lossy().to_string() };
                 this.update(cx, |m, cx| {
                     m.add_source(name, kind, cx);
@@ -115,28 +109,22 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             .detach();
         }
         NewSource::Video => {
-            let paths = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some(tr("Añadir vídeo", "Add video").into()),
-            });
+            let path = pick_path(cx, false, tr("Añadir vídeo", "Add video"));
             cx.spawn_in(window, async move |this, cx| {
-                let Ok(Ok(Some(paths))) = paths.await else { return };
-                let Some(path) = paths.into_iter().next() else { return };
+                let Some(path) = path.await else { return };
                 this.update_in(cx, |m, window, cx| {
                     if !is_supported_video(&path) {
                         window.push_notification(
                             Notification::warning(tr(
-                                "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
-                                "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+                                if cfg!(target_os = "linux") { "No parece un vídeo que Joelive pueda abrir. Prueba con MP4, MKV o WebM." } else { "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos." },
+                                if cfg!(target_os = "linux") { "This doesn't look like a video Joelive can open. Try MP4, MKV or WebM." } else { "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats." },
                             ))
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
                             cx,
                         );
                         return;
                     }
-                    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(tr("Vídeo", "Video").into());
+                    let name = name_from_file(&path, tr("Vídeo", "Video"));
                     let kind = SourceKind::Video { path: path.to_string_lossy().to_string(), looping: true, muted: false };
                     m.add_source(name, kind, cx);
                 })
@@ -177,10 +165,17 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
     }
 }
 
+/// Nombre de una fuente de archivo: el del archivo, sin extensión.
+fn name_from_file(path: &std::path::Path, fallback: &str) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(fallback.into())
+}
+
 /// Contenedores que AVFoundation sabe abrir.
 fn is_supported_video(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
+        // GStreamer abre también estos.
+        || (cfg!(target_os = "linux") && matches!(ext.as_str(), "mkv" | "webm" | "avi" | "ogv" | "mpg" | "mpeg" | "ts"))
 }
 
 /// Una pantalla tal y como se ofrece para elegirla.
@@ -261,9 +256,9 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .windows
                 .iter()
                 .map(|w| Choice {
-                    title: w.title.clone(),
+                    title: if w.title.is_empty() { w.app.clone() } else { w.title.clone() },
                     detail: format!("{} · {}×{}", w.app, w.width, w.height),
-                    name: format!("{} — {}", w.app, w.title),
+                    name: if w.title.is_empty() { w.app.clone() } else { format!("{} — {}", w.app, w.title) },
                     kind: SourceKind::Window { window_id: w.id, title: w.title.clone() },
                 })
                 .collect(),
@@ -379,6 +374,11 @@ struct SourceEditor {
     _screens_task: Option<Task<()>>,
     cameras: Option<Rc<[DeviceInfo]>>,
     cameras_task: Option<Task<()>>,
+    /// Formatos de la cámara elegida (su id y lo leído; `None` mientras se leen).
+    camera_modes: Option<(String, CameraModes)>,
+    /// Cámara cuyos formatos se están leyendo (y releyendo) ahora.
+    camera_modes_for: Option<String>,
+    _camera_modes_task: Option<Task<()>>,
     chat: Option<ChatFields>,
     alerts: Option<AlertFields>,
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
@@ -720,6 +720,9 @@ impl SourceEditor {
             _screens_task: screens_task,
             cameras: None,
             cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
+            camera_modes: None,
+            camera_modes_for: None,
+            _camera_modes_task: None,
             chat,
             alerts,
             _ticker: ticker,
@@ -887,85 +890,64 @@ impl SourceEditor {
         let size = |state: &Entity<InputState>, cx: &App| read(state, cx).parse::<u32>().ok().filter(|v| (16..=4096).contains(v));
         let (url, width, height, css) =
             (read(&fields.url, cx), size(&fields.size[0], cx), size(&fields.size[1], cx), read(&fields.css, cx));
+        self.change(cx, |source| {
+            let SourceKind::Browser(b) = &mut source.kind else { return false };
+            let before = b.clone();
+            b.url = url;
+            b.width = width.unwrap_or(b.width);
+            b.height = height.unwrap_or(b.height);
+            b.css = css;
+            *b != before
+        });
+    }
+
+    /// Cambia la fuente guardada y repinta el editor. Sólo cuenta como cambio
+    /// de la escena si `change` devuelve `true`.
+    fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Source) -> bool) {
         let id = self.source_id;
-        self.main
-            .update(cx, |m, cx| {
-                let Some(SourceKind::Browser(b)) = m.source_mut(id).map(|s| &mut s.kind) else { return };
-                let before = b.clone();
-                b.url = url;
-                b.width = width.unwrap_or(b.width);
-                b.height = height.unwrap_or(b.height);
-                b.css = css;
-                if *b != before {
-                    m.scene_changed(cx);
-                }
-            })
-            .ok();
+        self.main.update(cx, |m, cx| m.change_source(id, cx, change)).ok();
         cx.notify();
     }
 
     fn set_browser_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
-        let id = self.source_id;
-        self.main
-            .update(cx, |m, cx| {
-                if let Some(SourceKind::Browser(b)) = m.source_mut(id).map(|s| &mut s.kind)
-                    && b.fps != fps
-                {
-                    b.fps = fps;
-                    m.scene_changed(cx);
-                }
-            })
-            .ok();
-        cx.notify();
+        self.change(cx, |source| match &mut source.kind {
+            SourceKind::Browser(b) if b.fps != fps => {
+                b.fps = fps;
+                true
+            }
+            _ => false,
+        });
     }
 
     /// Interruptores y menús de los efectos (los campos van por `apply`).
     fn update_effects(&mut self, edit: impl FnOnce(&mut Effects), cx: &mut Context<Self>) {
-        let id = self.source_id;
-        self.main
-            .update(cx, |m, cx| {
-                if let Some(source) = m.source_mut(id) {
-                    edit(&mut source.effects);
-                    m.scene_changed(cx);
-                }
-            })
-            .ok();
-        cx.notify();
+        self.change(cx, |source| {
+            edit(&mut source.effects);
+            true
+        });
     }
 
     /// Cambios de la fuente «Chat» que no pasan por un campo de texto.
     fn update_chat(&mut self, edit: impl FnOnce(&mut ChatFeed), cx: &mut Context<Self>) {
-        let id = self.source_id;
-        self.main
-            .update(cx, |m, cx| {
-                if let Some(SourceKind::ChatFeed(feed)) = m.source_mut(id).map(|s| &mut s.kind) {
-                    edit(feed);
-                    m.scene_changed(cx);
-                }
-            })
-            .ok();
-        cx.notify();
+        self.change(cx, |source| {
+            let SourceKind::ChatFeed(feed) = &mut source.kind else { return false };
+            edit(feed);
+            true
+        });
     }
 
     /// Cambios de la fuente «Alertas de Twitch» que no pasan por un campo de texto.
     fn update_alerts(&mut self, edit: impl FnOnce(&mut TwitchAlertStyle), cx: &mut Context<Self>) {
-        let id = self.source_id;
-        self.main
-            .update(cx, |m, cx| {
-                if let Some(SourceKind::TwitchAlerts(style)) = m.source_mut(id).map(|s| &mut s.kind) {
-                    edit(style);
-                    m.scene_changed(cx);
-                }
-            })
-            .ok();
-        cx.notify();
+        self.change(cx, |source| {
+            let SourceKind::TwitchAlerts(style) = &mut source.kind else { return false };
+            edit(style);
+            true
+        });
     }
 
     fn alert_rows(&self, style: &TwitchAlertStyle, cx: &Context<Self>) -> Vec<Div> {
         let Some(f) = &self.alerts else { return Vec::new() };
         let app: &App = cx;
-        let muted = app.theme().muted_foreground;
-        let unit = |label: &'static str| div().text_xs().text_color(muted).child(label);
         let main = self.main.upgrade();
         let twitch = main.as_ref().and_then(|m| m.read(app).config.primary_destination(Platform::Twitch).cloned());
         // Sin codificador propio, Twitch recibe la misma señal que los demás.
@@ -980,14 +962,12 @@ impl SourceEditor {
             Some(_) => None,
         };
         let editor = cx.entity().downgrade();
-        let font = picker("alert-font", CountdownFont::ALL.map(|v| (v.label(), v)).to_vec(), style.font, move |font, _, cx| {
+        let fonts = CountdownFont::ALL.map(|v| (v.label().into(), v)).to_vec();
+        let font = dropdown("alert-font", fonts, style.font, false, move |font, _, cx| {
             editor.update(cx, |this, cx| this.update_alerts(|style| style.font = font, cx)).ok();
         });
         let event = |id: &'static str, label: &'static str, on: bool, set: fn(&mut TwitchAlertStyle, bool)| {
-            Switch::new(id).small().label(label).checked(on).on_change(cx.listener(move |this, on: &bool, _, cx| {
-                let on = *on;
-                this.update_alerts(|style| set(style, on), cx);
-            }))
+            flag(id, on, cx, move |this, on, _, cx| this.update_alerts(|style| set(style, on), cx)).label(label)
         };
         let test = Button::new("alert-test").small().outline().label(tr("Probar alerta", "Test alert")).on_click(cx.listener(
             |this, _: &ClickEvent, _, cx| {
@@ -1002,11 +982,12 @@ impl SourceEditor {
                 tr("Dónde", "Where"),
                 v_flex()
                     .gap_1()
-                    .child(div().text_xs().text_color(muted).child(
+                    .child(hint(
                         tr(
                             "Sólo en la emisión de Twitch. En el preview se ve con un marco morado; el resto de destinos y la grabación no la reciben. Va siempre por encima de las demás fuentes.",
                             "Only on the Twitch stream. The preview shows it with a purple frame; other destinations and the recording don't get it. It always stays above the other sources.",
                         ),
+                        app,
                     ))
                     .when_some(warning, |el, warning| el.child(div().text_xs().text_color(palette::warn()).child(warning))),
                 app,
@@ -1022,34 +1003,25 @@ impl SourceEditor {
             ),
             row(
                 tr("Letra", "Font"),
-                h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(unit("px")))),
+                h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(hint("px", app)))),
                 app,
             ),
             color_row(tr("Texto", "Text"), &f.rgb, app),
             row(
                 tr("Fondo", "Background"),
-                v_flex().gap_2().child(color_input(&f.bg_rgb, app)).child(
-                    h_flex()
-                        .gap_3()
-                        .child(div().flex_1().child(Slider::new(&f.bg_opacity)))
-                        .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", style.bg_opacity * 100.))),
-                ),
+                v_flex().gap_2().child(color_input(&f.bg_rgb, app)).child(percent_slider(&f.bg_opacity, style.bg_opacity)),
                 app,
             ),
             row(
                 tr("Mensaje", "Message"),
-                Switch::new("alert-message").small().label(tr("Lo que escribe al suscribirse", "What they write when subscribing")).checked(style.message).on_change(
-                    cx.listener(|this, on: &bool, _, cx| {
-                        let on = *on;
-                        this.update_alerts(|style| style.message = on, cx);
-                    }),
-                ),
+                flag("alert-message", style.message, cx, |this, on, _, cx| this.update_alerts(|style| style.message = on, cx))
+                    .label(tr("Lo que escribe al suscribirse", "What they write when subscribing")),
                 app,
             ),
-            row(tr("Duración", "Duration"), div().w(px(110.)).child(Input::new(&f.duration).suffix(unit("s"))), app),
+            row(tr("Duración", "Duration"), div().w(px(110.)).child(Input::new(&f.duration).suffix(hint("s", app))), app),
             row(
                 tr("Prueba", "Test"),
-                h_flex().gap_3().child(test).child(unit(tr("Se ve en el preview; no se emite.", "Shown in the preview; not streamed."))),
+                h_flex().gap_3().child(test).child(hint(tr("Se ve en el preview; no se emite.", "Shown in the preview; not streamed."), app)),
                 app,
             ),
         ]
@@ -1080,8 +1052,6 @@ impl SourceEditor {
     fn chat_rows(&self, feed: &ChatFeed, cx: &Context<Self>) -> Vec<Div> {
         let Some(f) = &self.chat else { return Vec::new() };
         let app: &App = cx;
-        let muted = app.theme().muted_foreground;
-        let unit = |label: &'static str| div().text_xs().text_color(muted).child(label);
         let connected = self.main.upgrade().is_some_and(|m| m.read(app).has_chat_accounts());
         let presets = ChatFeed::PRESETS.into_iter().enumerate().map(|(i, (name, preset))| {
             let button = Button::new(("chat-preset", i))
@@ -1093,7 +1063,8 @@ impl SourceEditor {
             div().debug_selector(move || format!("chat-preset-{name}")).child(button)
         });
         let editor = cx.entity().downgrade();
-        let font = picker("chat-font", CountdownFont::ALL.map(|v| (v.label(), v)).to_vec(), feed.font, move |font, _, cx| {
+        let fonts = CountdownFont::ALL.map(|v| (v.label().into(), v)).to_vec();
+        let font = dropdown("chat-font", fonts, feed.font, false, move |font, _, cx| {
             editor.update(cx, |this, cx| this.update_chat(|feed| feed.font = font, cx)).ok();
         });
         let name_rgb = feed.name_rgb;
@@ -1113,13 +1084,13 @@ impl SourceEditor {
                                 this.update_chat(|feed| feed.platforms = platforms, cx);
                             })),
                     )
-                    .when(!connected, |el| el.child(unit(tr("Conecta Twitch o YouTube en Ajustes → Emisión.", "Connect Twitch or YouTube in Settings → Stream.")))),
+                    .when(!connected, |el| el.child(hint(tr("Conecta Twitch o YouTube en Ajustes → Emisión.", "Connect Twitch or YouTube in Settings → Stream."), app))),
                 app,
             ),
             row(tr("Estilo", "Style"), h_flex().debug_selector(|| "chat-presets".into()).gap_1().children(presets), app),
             row(
                 tr("Letra", "Font"),
-                h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(unit("px")))),
+                h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(hint("px", app)))),
                 app,
             ),
             color_row(tr("Texto", "Text"), &f.rgb, app),
@@ -1128,15 +1099,12 @@ impl SourceEditor {
                 v_flex()
                     .gap_2()
                     .child(
-                        Switch::new("chat-author-colors")
-                            .small()
-                            .label(tr("El color de cada autor", "Each author's color"))
-                            .checked(name_rgb.is_none())
-                            .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                let color = this.chat.as_ref().and_then(|f| parse_hex_color(&f.name_rgb.read(cx).value()));
-                                let name_rgb = (!*on).then(|| color.unwrap_or(0xFFFFFF));
-                                this.update_chat(|feed| feed.name_rgb = name_rgb, cx);
-                            })),
+                        flag("chat-author-colors", name_rgb.is_none(), cx, |this, on, _, cx| {
+                            let color = this.chat.as_ref().and_then(|f| parse_hex_color(&f.name_rgb.read(cx).value()));
+                            let name_rgb = (!on).then(|| color.unwrap_or(0xFFFFFF));
+                            this.update_chat(|feed| feed.name_rgb = name_rgb, cx);
+                        })
+                        .label(tr("El color de cada autor", "Each author's color")),
                     )
                     .when(name_rgb.is_some(), |el| el.child(color_input(&f.name_rgb, app))),
                 app,
@@ -1158,33 +1126,24 @@ impl SourceEditor {
                     )
                     .when(feed.background != ChatBackground::None, |el| {
                         el.child(color_input(&f.bg_rgb, app))
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .child(div().flex_1().child(Slider::new(&f.bg_opacity)))
-                                    .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", feed.bg_opacity * 100.))),
-                            )
-                            .child(Input::new(&f.bg_radius).prefix(unit(tr("Radio", "Radius"))).suffix(unit("px")))
+                            .child(percent_slider(&f.bg_opacity, feed.bg_opacity))
+                            .child(Input::new(&f.bg_radius).prefix(hint(tr("Radio", "Radius"), app)).suffix(hint("px", app)))
                     }),
                 app,
             ),
-            row(tr("Separación", "Spacing"), div().w(px(110.)).child(Input::new(&f.gap).suffix(unit("px"))), app),
+            row(tr("Separación", "Spacing"), div().w(px(110.)).child(Input::new(&f.gap).suffix(hint("px", app))), app),
             row(
                 tr("Detalles", "Details"),
                 h_flex()
                     .gap_4()
-                    .child(Switch::new("chat-logos").small().label(tr("Logo de la plataforma", "Platform logo")).checked(feed.logos).on_change(
-                        cx.listener(|this, on: &bool, _, cx| {
-                            let on = *on;
-                            this.update_chat(|feed| feed.logos = on, cx);
-                        }),
-                    ))
-                    .child(Switch::new("chat-shadow").small().label(tr("Sombra del texto", "Text shadow")).checked(feed.shadow).on_change(
-                        cx.listener(|this, on: &bool, _, cx| {
-                            let on = *on;
-                            this.update_chat(|feed| feed.shadow = on, cx);
-                        }),
-                    )),
+                    .child(
+                        flag("chat-logos", feed.logos, cx, |this, on, _, cx| this.update_chat(|feed| feed.logos = on, cx))
+                            .label(tr("Logo de la plataforma", "Platform logo")),
+                    )
+                    .child(
+                        flag("chat-shadow", feed.shadow, cx, |this, on, _, cx| this.update_chat(|feed| feed.shadow = on, cx))
+                            .label(tr("Sombra del texto", "Text shadow")),
+                    ),
                 app,
             ),
         ]
@@ -1193,7 +1152,6 @@ impl SourceEditor {
     fn browser_rows(&self, browser: &BrowserSource, cx: &Context<Self>) -> Vec<Div> {
         let Some(fields) = &self.browser else { return Vec::new() };
         let app: &App = cx;
-        let muted = app.theme().muted_foreground;
         let id = self.source_id;
         let editor = cx.entity().downgrade();
         let current = browser.fps;
@@ -1231,11 +1189,22 @@ impl SourceEditor {
                             .child(Input::new(&fields.size[1]).prefix(div().text_xs().child(tr("Al", "H"))))
                             .child(fps),
                     )
-                    .child(div().text_xs().text_color(muted).child(
+                    .child(
+                        flag("browser-adaptive", browser.adaptive_fps, cx, |this, on, _, cx| {
+                            this.change(cx, |source| {
+                                let SourceKind::Browser(b) = &mut source.kind else { return false };
+                                b.adaptive_fps = on;
+                                true
+                            })
+                        })
+                        .label(tr("Reducir FPS si no hay cambios", "Reduce FPS when idle")),
+                    )
+                    .child(hint(
                         tr(
                             "Sólo se carga mientras la fuente se ve y sólo se captura si hay preview o emisión. Intro aplica los cambios.",
                             "Only loaded while the source is visible, and only captured when there is a preview or stream. Enter applies changes.",
                         ),
+                        app,
                     )),
                 app,
             ),
@@ -1246,25 +1215,11 @@ impl SourceEditor {
     fn effect_rows(&self, kind: &SourceKind, fx: &Effects, cx: &Context<Self>) -> Vec<Div> {
         let Some(fields) = &self.effects else { return Vec::new() };
         let app: &App = cx;
-        let muted = app.theme().muted_foreground;
         let editor = cx.entity().downgrade();
-        let current = fx.mask;
-        let shape = Button::new("fx-mask")
-            .outline()
-            .small()
-            .label(current.label())
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                for mask in Mask::ALL {
-                    let editor = editor.clone();
-                    menu = menu.item(PopupMenuItem::new(mask.label()).checked(mask == current).on_click(
-                        move |_, _, cx| {
-                            editor.update(cx, |this, cx| this.update_effects(|fx| fx.mask = mask, cx)).ok();
-                        },
-                    ));
-                }
-                menu
-            });
+        let masks = Mask::ALL.map(|v| (v.label().into(), v)).to_vec();
+        let shape = dropdown("fx-mask", masks, fx.mask, false, move |mask, _, cx| {
+            editor.update(cx, |this, cx| this.update_effects(|fx| fx.mask = mask, cx)).ok();
+        });
         let mut rows = vec![
             row(
                 tr("Forma", "Shape"),
@@ -1283,12 +1238,8 @@ impl SourceEditor {
             ),
             row(
                 tr("Sombra", "Shadow"),
-                Switch::new("fx-shadow").small().label(tr("Sombra suave debajo", "Soft shadow underneath")).checked(fx.shadow).on_change(cx.listener(
-                    |this, on: &bool, _, cx| {
-                        let on = *on;
-                        this.update_effects(|fx| fx.shadow = on, cx);
-                    },
-                )),
+                flag("fx-shadow", fx.shadow, cx, |this, on, _, cx| this.update_effects(|fx| fx.shadow = on, cx))
+                    .label(tr("Sombra suave debajo", "Soft shadow underneath")),
                 app,
             ),
         ];
@@ -1301,29 +1252,21 @@ impl SourceEditor {
                         h_flex()
                             .gap_4()
                             .child(
-                                Switch::new("fx-remove-bg")
-                                    .small()
-                                    .label(tr("Quitar el fondo (sin croma)", "Remove background (no chroma key)"))
-                                    .checked(fx.remove_background)
-                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                        let on = *on;
-                                        this.update_effects(|fx| fx.remove_background = on, cx);
-                                    })),
+                                flag("fx-remove-bg", fx.remove_background, cx, |this, on, _, cx| {
+                                    this.update_effects(|fx| fx.remove_background = on, cx)
+                                })
+                                .label(tr("Quitar el fondo (sin croma)", "Remove background (no chroma key)")),
                             )
                             // En Linux el recorte ya es ligero: no hay modo rápido.
                             .when(!cfg!(target_os = "linux"), |row| row.child(
-                                Switch::new("fx-fast-cutout")
-                                    .small()
-                                    .label(tr("Recorte rápido", "Fast cutout"))
-                                    .checked(fx.fast_cutout)
-                                    .disabled(!fx.remove_background)
-                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                        let on = *on;
-                                        this.update_effects(|fx| fx.fast_cutout = on, cx);
-                                    })),
+                                flag("fx-fast-cutout", fx.fast_cutout, cx, |this, on, _, cx| {
+                                    this.update_effects(|fx| fx.fast_cutout = on, cx)
+                                })
+                                .label(tr("Recorte rápido", "Fast cutout"))
+                                .disabled(!fx.remove_background),
                             )),
                     )
-                    .child(div().text_xs().text_color(muted).child(if cfg!(target_os = "linux") {
+                    .child(hint(if cfg!(target_os = "linux") {
                         tr(
                             "Un modelo de IA recorta a la persona en cada fotograma, en el propio ordenador. Funciona mejor con buena luz y un fondo que no se parezca a tu ropa.",
                             "An AI model cuts out the person on every frame, on this computer. Works best with good light and a background unlike your clothes.",
@@ -1333,7 +1276,7 @@ impl SourceEditor {
                             "Vision recorta a la persona en el Neural Engine. El recorte rápido gasta la mitad de CPU con bordes algo peores.",
                             "Vision cuts out the person on the Neural Engine. Fast cutout uses half the CPU, with slightly rougher edges.",
                         )
-                    })),
+                    }, app)),
                 app,
             ));
         }
@@ -1342,16 +1285,11 @@ impl SourceEditor {
 
     /// Cambia el bucle o el silencio de un vídeo (no reinicia la reproducción).
     fn update_video(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut bool, &mut bool)) {
-        let id = self.source_id;
-        self.main
-            .update(cx, |m, cx| {
-                if let Some(SourceKind::Video { looping, muted, .. }) = m.source_mut(id).map(|s| &mut s.kind) {
-                    edit(looping, muted);
-                    m.scene_changed(cx);
-                }
-            })
-            .ok();
-        cx.notify();
+        self.change(cx, |source| {
+            let SourceKind::Video { looping, muted, .. } = &mut source.kind else { return false };
+            edit(looping, muted);
+            true
+        });
     }
 
     /// Cambia la pantalla capturada. Si la fuente se llamaba como la pantalla
@@ -1388,16 +1326,11 @@ impl SourceEditor {
     }
 
     fn set_cursor(&mut self, on: bool, cx: &mut Context<Self>) {
-        let id = self.source_id;
-        self.main
-            .update(cx, |m, cx| {
-                if let Some(SourceKind::Display { show_cursor, .. }) = m.source_mut(id).map(|s| &mut s.kind) {
-                    *show_cursor = on;
-                    m.scene_changed(cx);
-                }
-            })
-            .ok();
-        cx.notify();
+        self.change(cx, |source| {
+            let SourceKind::Display { show_cursor, .. } = &mut source.kind else { return false };
+            *show_cursor = on;
+            true
+        });
     }
 
     fn load_cameras(cx: &mut Context<Self>) -> Task<()> {
@@ -1411,16 +1344,72 @@ impl SourceEditor {
         })
     }
 
-    fn set_camera(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.main.update(cx, |m, cx| {
-            if let Some(SourceKind::Camera { device_id }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
-                && device_id != id
-            {
-                id.clone_into(device_id);
-                m.scene_changed(cx);
+    /// Lee los formatos de la cámara `device_id` mientras el editor siga abierto:
+    /// el activo cambia cuando el motor la abre (o la reabre) y la configura.
+    fn load_camera_modes(device_id: String, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let id = device_id.clone();
+                let modes = cx.background_spawn(async move { devices::camera_modes(&id) }).await;
+                let alive = this.update(cx, |this, cx| {
+                    let fresh = Some((device_id.clone(), modes));
+                    if this.camera_modes != fresh {
+                        this.camera_modes = fresh;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(CAMERA_MODES_REFRESH).await;
             }
-        }).ok();
-        cx.notify();
+        })
+    }
+
+    /// Resoluciones y fps que ofrece la cámara, con el formato en uso resaltado.
+    fn camera_modes_row(&self, device_id: &str, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let modes = self.camera_modes.as_ref().filter(|(id, _)| id == device_id).map(|(_, modes)| modes);
+        let body = match modes {
+            None => hint(tr("Leyendo formatos…", "Reading formats…"), cx),
+            Some(modes) if modes.modes.is_empty() => hint(
+                tr("Sin formatos: el dispositivo no está conectado.", "No formats: the device isn't connected."),
+                cx,
+            ),
+            Some(modes) => {
+                let active = modes.active;
+                let lines = modes.modes.iter().enumerate().map(|(i, mode)| {
+                    let rates = mode.rates.iter().map(|r| devices::format_fps_range(*r)).collect::<Vec<_>>().join(" · ");
+                    let in_use = active.filter(|(w, h, _)| (*w, *h) == (mode.width, mode.height));
+                    let color = if in_use.is_some() { theme.foreground } else { theme.muted_foreground };
+                    let suffix = in_use.map(|(_, _, fps)| match fps {
+                        Some(fps) => format!("{} {} fps", tr("en uso a", "in use at"), devices::format_fps(fps)),
+                        None => tr("en uso", "in use").to_string(),
+                    });
+                    h_flex()
+                        .id(("camera-mode", i))
+                        .gap_2()
+                        .text_xs()
+                        .text_color(color)
+                        .child(div().w(px(76.)).flex_none().child(format!("{}×{}", mode.width, mode.height)))
+                        .child(div().child(format!("{rates} fps")))
+                        .child(div().text_color(theme.muted_foreground).child(mode.pixel_formats.join(", ")))
+                        .when_some(suffix, |el, suffix| el.child(div().font_weight(FontWeight::SEMIBOLD).child(suffix)))
+                });
+                v_flex().gap_0p5().debug_selector(|| "camera-modes".into()).children(lines)
+            }
+        };
+        row(tr("Formatos", "Formats"), body, cx)
+    }
+
+    fn set_camera(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.change(cx, |source| match &mut source.kind {
+            SourceKind::Camera { device_id } if device_id != id => {
+                id.clone_into(device_id);
+                true
+            }
+            _ => false,
+        });
     }
 
     fn camera_row(&self, device_id: &str, cx: &Context<Self>) -> Div {
@@ -1467,14 +1456,13 @@ impl SourceEditor {
         row(tr("Dispositivo de vídeo", "Video device"), v_flex().gap_1()
             .child(h_flex().debug_selector(|| "camera-picker".into()).child(picker))
             .when(self.cameras.is_some() && cameras.is_empty(), |el| {
-                el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr("No se detectan cámaras ni capturadoras.", "No cameras or capture cards detected.")))
+                el.child(hint(tr("No se detectan cámaras ni capturadoras.", "No cameras or capture cards detected."), cx))
             }), cx)
     }
 
     /// Selector de pantalla y cursor de una captura de pantalla.
     fn screen_row(&self, display_id: u32, uuid: Option<&str>, cursor: bool, cx: &Context<Self>) -> Div {
         let app: &App = cx;
-        let muted = app.theme().muted_foreground;
         let current = self.screens.as_ref().map(|screens| screens.iter().find(|s| s.is(display_id, uuid)));
         let current_id = current.flatten().map(|s| s.id);
         let (label, detail): (String, Option<String>) = match current {
@@ -1511,17 +1499,14 @@ impl SourceEditor {
                 }
                 menu
             });
-        let cursor = Switch::new("screen-cursor")
-            .small()
-            .label(tr("Mostrar cursor", "Show cursor"))
-            .checked(cursor)
-            .on_change(cx.listener(|this, on: &bool, _, cx| this.set_cursor(*on, cx)));
+        let cursor =
+            flag("screen-cursor", cursor, cx, |this, on, _, cx| this.set_cursor(on, cx)).label(tr("Mostrar cursor", "Show cursor"));
         row(
             "Monitor",
             v_flex()
                 .gap_1()
                 .child(h_flex().gap_4().child(picker).child(cursor))
-                .when_some(detail, |el, detail| el.child(div().text_xs().text_color(muted).child(detail))),
+                .when_some(detail, |el, detail| el.child(hint(detail, app))),
             app,
         )
     }
@@ -1569,7 +1554,6 @@ impl SourceEditor {
             return Vec::new();
         };
         let app: &App = cx;
-        let muted = app.theme().muted_foreground;
         let editor = cx.entity().downgrade();
         let now = now_ms();
         let clock = c.clock_text(now);
@@ -1580,7 +1564,6 @@ impl SourceEditor {
             CountdownState::Paused { .. } => (trf!("En pausa · {clock}", "Paused · {clock}"), tr("Reanudar", "Resume"), AppIcon::Play),
         };
         let stopped = c.state == CountdownState::Stopped;
-        let unit = |label: &'static str| div().text_xs().text_color(muted).child(label);
         let presets = [1u64, 5, 10, 15, 30].map(|min| {
             Button::new(("countdown-preset", min as usize)).xsmall().ghost().label(format!("{min} min")).on_click(
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.set_duration(min * 60, window, cx)),
@@ -1595,13 +1578,13 @@ impl SourceEditor {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(Input::new(&f.duration[0]).suffix(unit("h")))
-                            .child(Input::new(&f.duration[1]).suffix(unit("min")))
-                            .child(Input::new(&f.duration[2]).suffix(unit("s"))),
+                            .child(Input::new(&f.duration[0]).suffix(hint("h", app)))
+                            .child(Input::new(&f.duration[1]).suffix(hint("min", app)))
+                            .child(Input::new(&f.duration[2]).suffix(hint("s", app))),
                     )
                     .child(h_flex().gap_1().children(presets))
                     .when(!stopped, |el| {
-                        el.child(div().text_xs().text_color(muted).child(tr("La nueva duración se aplica al reiniciar.", "The new duration applies on reset.")))
+                        el.child(hint(tr("La nueva duración se aplica al reiniciar.", "The new duration applies on reset."), app))
                     }),
                 app,
             ),
@@ -1636,24 +1619,16 @@ impl SourceEditor {
                 v_flex()
                     .gap_2()
                     .child(
-                        Switch::new("countdown-auto-start")
-                            .small()
-                            .label(tr("Iniciar automáticamente al mostrar", "Start automatically when shown"))
-                            .checked(c.auto_start)
-                            .on_change(cx.listener(|this, on: &bool, window, cx| {
-                                let on = *on;
-                                this.update_countdown(move |c| c.auto_start = on, window, cx);
-                            })),
+                        flag("countdown-auto-start", c.auto_start, cx, |this, on, window, cx| {
+                            this.update_countdown(move |c| c.auto_start = on, window, cx)
+                        })
+                        .label(tr("Iniciar automáticamente al mostrar", "Start automatically when shown")),
                     )
                     .child(
-                        Switch::new("countdown-auto-reset")
-                            .small()
-                            .label(tr("Reiniciar automáticamente al mostrar", "Reset automatically when shown"))
-                            .checked(c.auto_reset)
-                            .on_change(cx.listener(|this, on: &bool, window, cx| {
-                                let on = *on;
-                                this.update_countdown(move |c| c.auto_reset = on, window, cx);
-                            })),
+                        flag("countdown-auto-reset", c.auto_reset, cx, |this, on, window, cx| {
+                            this.update_countdown(move |c| c.auto_reset = on, window, cx)
+                        })
+                        .label(tr("Reiniciar automáticamente al mostrar", "Reset automatically when shown")),
                     ),
                 app,
             ),
@@ -1664,7 +1639,7 @@ impl SourceEditor {
                 countdown_picker(
                     "countdown-format",
                     editor.clone(),
-                    CountdownFormat::ALL.map(|v| (v.label(), v)).to_vec(),
+                    CountdownFormat::ALL.map(|v| (v.label().into(), v)).to_vec(),
                     style.format,
                     |c, v| c.style.format = v,
                 ),
@@ -1677,18 +1652,18 @@ impl SourceEditor {
                     .child(countdown_picker(
                         "countdown-font",
                         editor.clone(),
-                        CountdownFont::ALL.map(|v| (v.label(), v)).to_vec(),
+                        CountdownFont::ALL.map(|v| (v.label().into(), v)).to_vec(),
                         style.font,
                         |c, v| c.style.font = v,
                     ))
                     .child(countdown_picker(
                         "countdown-weight",
                         editor,
-                        CountdownWeight::ALL.map(|v| (v.label(), v)).to_vec(),
+                        CountdownWeight::ALL.map(|v| (v.label().into(), v)).to_vec(),
                         style.weight,
                         |c, v| c.style.weight = v,
                     ))
-                    .child(div().w(px(110.)).flex_none().child(Input::new(size).suffix(unit("px")))),
+                    .child(div().w(px(110.)).flex_none().child(Input::new(size).suffix(hint("px", app)))),
                 app,
             ),
             color_row("Color", color, app),
@@ -1699,31 +1674,26 @@ impl SourceEditor {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(Switch::new("countdown-bg").small().checked(style.background).on_change(cx.listener(
-                                |this, on: &bool, window, cx| {
-                                    let on = *on;
-                                    this.update_countdown(move |c| c.style.background = on, window, cx);
+                            .child(flag("countdown-bg", style.background, cx, |this, on, window, cx| {
+                                this.update_countdown(move |c| c.style.background = on, window, cx)
+                            }))
+                            .child(hint(
+                                if style.background {
+                                    tr("Caja redondeada detrás del texto", "Rounded box behind the text")
+                                } else {
+                                    tr("Sin fondo", "No background")
                                 },
-                            )))
-                            .child(div().text_xs().text_color(muted).child(if style.background {
-                                tr("Caja redondeada detrás del texto", "Rounded box behind the text")
-                            } else {
-                                tr("Sin fondo", "No background")
-                            })),
+                                app,
+                            )),
                     )
                     .when(style.background, |el| {
                         el.child(color_input(&f.bg_color, app))
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .child(div().flex_1().child(Slider::new(&f.bg_opacity)))
-                                    .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", style.bg_opacity * 100.))),
-                            )
+                            .child(percent_slider(&f.bg_opacity, style.bg_opacity))
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(Input::new(&f.bg_radius).prefix(unit(tr("Radio", "Radius"))).suffix(unit("px")))
-                                    .child(Input::new(&f.bg_padding).prefix(unit(tr("Margen", "Padding"))).suffix(unit("px"))),
+                                    .child(Input::new(&f.bg_radius).prefix(hint(tr("Radio", "Radius"), app)).suffix(hint("px", app)))
+                                    .child(Input::new(&f.bg_padding).prefix(hint(tr("Margen", "Padding"), app)).suffix(hint("px", app))),
                             )
                     }),
                 app,
@@ -1736,13 +1706,32 @@ impl SourceEditor {
 fn countdown_picker<T: Copy + PartialEq + 'static>(
     id: &'static str,
     editor: WeakEntity<SourceEditor>,
-    options: Vec<(&'static str, T)>,
+    options: Vec<(SharedString, T)>,
     current: T,
     set: fn(&mut Countdown, T),
 ) -> AnyElement {
-    picker(id, options, current, move |value, window, cx| {
+    dropdown(id, options, current, false, move |value, window, cx| {
         editor.update(cx, |this, cx| this.update_countdown(|c| set(c, value), window, cx)).ok();
     })
+}
+
+/// Deslizador de 0 a 1 con su valor en porcentaje al lado.
+fn percent_slider(state: &Entity<SliderState>, value: f32) -> Div {
+    h_flex()
+        .gap_3()
+        .child(div().flex_1().child(Slider::new(state)))
+        .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", value * 100.)))
+}
+
+/// Interruptor pequeño del editor; `set` recibe el valor nuevo. La etiqueta,
+/// si lleva, la pone quien lo usa.
+fn flag(
+    id: &'static str,
+    checked: bool,
+    cx: &Context<SourceEditor>,
+    set: impl Fn(&mut SourceEditor, bool, &mut Window, &mut Context<SourceEditor>) + 'static,
+) -> Switch {
+    Switch::new(id).small().checked(checked).on_change(cx.listener(move |this, on: &bool, window, cx| set(this, *on, window, cx)))
 }
 
 /// Nombre visible de un estilo de `ChatFeed::PRESETS` (el original, en
@@ -1754,32 +1743,6 @@ fn chat_preset_label(name: &'static str) -> &'static str {
         "Claro" => tr("Claro", "Light"),
         other => other,
     }
-}
-
-/// Desplegable para elegir un valor.
-fn picker<T: Copy + PartialEq + 'static>(
-    id: &'static str,
-    options: Vec<(&'static str, T)>,
-    current: T,
-    set: impl Fn(T, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let label = options.iter().find(|(_, v)| *v == current).map(|(l, _)| *l).unwrap_or("—");
-    let set = Rc::new(set);
-    Button::new(id)
-        .outline()
-        .small()
-        .label(label)
-        .dropdown_caret(true)
-        .dropdown_menu(move |mut menu, _, _| {
-            for (label, value) in options.iter().copied() {
-                let set = set.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label).checked(value == current).on_click(move |_, window, cx| set(value, window, cx)),
-                );
-            }
-            menu
-        })
-        .into_any_element()
 }
 
 /// Muestra del color + campo hexadecimal (avisa si no es válido).
@@ -1800,6 +1763,14 @@ fn color_input(state: &Entity<InputState>, cx: &App) -> Div {
         )
         .child(Input::new(state))
         .when(valid.is_none(), |el| el.child(div().text_xs().text_color(palette::warn()).child(tr("Usa #RRGGBB", "Use #RRGGBB"))))
+}
+
+/// Cada cuánto se releen los formatos de la cámara con su editor abierto.
+const CAMERA_MODES_REFRESH: Duration = Duration::from_secs(2);
+
+/// Texto de ayuda o unidad, pequeño y atenuado.
+fn hint(text: impl IntoElement, cx: &App) -> Div {
+    div().text_xs().text_color(cx.theme().muted_foreground).child(text)
 }
 
 fn color_row(label: &'static str, state: &Entity<InputState>, cx: &App) -> Div {
@@ -1857,6 +1828,17 @@ impl Render for SourceEditor {
             _ => Vec::new(),
         };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
+        // Formatos de la cámara elegida: se vuelven a leer si cambia (también al deshacer).
+        if let Some(SourceKind::Camera { device_id }) = kind
+            && self.camera_modes_for.as_deref() != Some(device_id.as_str())
+        {
+            self.camera_modes_for = Some(device_id.clone());
+            self._camera_modes_task = Some(Self::load_camera_modes(device_id.clone(), cx));
+        }
+        let modes_row = match kind {
+            Some(SourceKind::Camera { device_id }) => Some(self.camera_modes_row(device_id, cx)),
+            _ => None,
+        };
         let device_row = match kind {
             Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
@@ -1869,6 +1851,7 @@ impl Render for SourceEditor {
             .gap_3()
             .child(row(tr("Nombre", "Name"), Input::new(&self.name), app))
             .children(device_row)
+            .children(modes_row)
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
@@ -1891,18 +1874,14 @@ impl Render for SourceEditor {
                     tr("Reproducción", "Playback"),
                     h_flex()
                         .gap_4()
-                        .child(Switch::new("video-loop").small().label(tr("Repetir en bucle", "Loop")).checked(looping).on_change(
-                            cx.listener(move |this, on: &bool, _, cx| {
-                                let on = *on;
-                                this.update_video(cx, |looping, _| *looping = on);
-                            }),
-                        ))
-                        .child(Switch::new("video-mute").small().label(tr("Silenciar audio", "Mute audio")).checked(muted).on_change(
-                            cx.listener(move |this, on: &bool, _, cx| {
-                                let on = *on;
-                                this.update_video(cx, |_, muted| *muted = on);
-                            }),
-                        )),
+                        .child(
+                            flag("video-loop", looping, cx, |this, on, _, cx| this.update_video(cx, |looping, _| *looping = on))
+                                .label(tr("Repetir en bucle", "Loop")),
+                        )
+                        .child(
+                            flag("video-mute", muted, cx, |this, on, _, cx| this.update_video(cx, |_, muted| *muted = on))
+                                .label(tr("Silenciar audio", "Mute audio")),
+                        ),
                     app,
                 ))
             })
@@ -1921,7 +1900,6 @@ impl Render for SourceEditor {
                 app,
             ))
             .when_some(self.crop.as_ref(), |el, [left, top, right, bottom]| {
-                let muted = app.theme().muted_foreground;
                 el.child(row(
                     tr("Recorte (px)", "Crop (px)"),
                     v_flex()
@@ -1934,25 +1912,20 @@ impl Render for SourceEditor {
                                 .child(Input::new(right).prefix(div().text_xs().child(tr("Der", "R"))))
                                 .child(Input::new(bottom).prefix(div().text_xs().child(tr("Abj", "B")))),
                         )
-                        .child(div().text_xs().text_color(muted).child(crop_hint))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(tr(
-                                    if cfg!(target_os = "macos") { "En el preview: arrastra los tiradores laterales, o ⌥ + esquina." } else { "En el preview: arrastra los tiradores laterales, o Alt + esquina." },
-                                    if cfg!(target_os = "macos") { "In the preview: drag the side handles, or ⌥ + corner." } else { "In the preview: drag the side handles, or Alt + corner." },
-                                )),
-                        ),
+                        .child(hint(crop_hint, app))
+                        .child(hint(
+                            tr(
+                                if cfg!(target_os = "macos") { "En el preview: arrastra los tiradores laterales, o ⌥ + esquina." } else { "En el preview: arrastra los tiradores laterales, o Alt + esquina." },
+                                if cfg!(target_os = "macos") { "In the preview: drag the side handles, or ⌥ + corner." } else { "In the preview: drag the side handles, or Alt + corner." },
+                            ),
+                            app,
+                        )),
                     app,
                 ))
             })
             .child(row(
                 tr("Opacidad", "Opacity"),
-                h_flex()
-                    .gap_3()
-                    .child(div().flex_1().child(Slider::new(&self.opacity)))
-                    .child(div().w(px(40.)).text_xs().child(trf!("{:.0} %", "{:.0}%", opacity * 100.))),
+                percent_slider(&self.opacity, opacity),
                 app,
             ))
             .children(effect_rows)

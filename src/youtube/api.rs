@@ -3,9 +3,9 @@
 
 use super::pkce::{Pkce, random_state};
 use crate::i18n::tr;
-use crate::twitch::http::{self, Body, Response, encode, form};
+use crate::twitch::http::{self, Body, Response, encode, form, query_params};
+use crate::oauth::TokenStore;
 use anyhow::{Context, Result, anyhow, bail};
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
@@ -274,40 +274,6 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
     Ok(code)
 }
 
-fn percent_decode(text: &str) -> String {
-    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                (Some(high), Some(low)) => {
-                    out.push(high * 16 + low);
-                    i += 2;
-                }
-                _ => out.push(b'%'),
-            },
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn query_params(target: &str) -> Vec<(String, String)> {
-    let query = target.split_once('?').map(|(_, q)| q).unwrap_or_default();
-    query
-        .split('&')
-        .filter(|kv| !kv.is_empty())
-        .map(|kv| {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            (percent_decode(k), percent_decode(v))
-        })
-        .collect()
-}
-
 pub fn revoke(token: &str) {
     if let Err(e) = http::request("POST", REVOKE, &[], Body::Form(form(&[("token", token)]))) {
         log::warn!("No se pudo revocar el token de YouTube: {e:#}");
@@ -400,76 +366,36 @@ pub struct ChatPage {
     pub offline: bool,
 }
 
-struct Session {
-    access: String,
-    refresh: String,
-    generation: u64,
-}
-
-type RefreshCallback = Box<dyn Fn(String, String) + Send + Sync>;
-
 pub struct Client {
     pub client_id: String,
     client_secret: Option<String>,
-    session: Mutex<Session>,
-    /// Un solo refresco a la vez, con la petición fuera del cerrojo de `session`
-    /// (la interfaz lo toma para leer los tokens).
-    refreshing: Mutex<()>,
-    on_refresh: Mutex<Option<RefreshCallback>>,
+    oauth: TokenStore,
 }
 
 impl Client {
     pub fn new(client_id: String, client_secret: Option<String>, access: String, refresh: String) -> Self {
-        Self {
-            client_id,
-            client_secret,
-            session: Mutex::new(Session { access, refresh, generation: 0 }),
-            refreshing: Mutex::new(()),
-            on_refresh: Mutex::new(None),
-        }
+        Self { client_id, client_secret, oauth: TokenStore::new(access, refresh) }
     }
 
     pub fn set_on_refresh(&self, callback: impl Fn(String, String) + Send + Sync + 'static) {
-        *self.on_refresh.lock() = Some(Box::new(callback));
+        self.oauth.set_on_refresh(callback);
     }
 
     pub fn tokens(&self) -> (String, String) {
-        let s = self.session.lock();
-        (s.access.clone(), s.refresh.clone())
+        self.oauth.tokens()
     }
 
     fn refresh(&self, generation: u64) -> Result<()> {
-        let _one = self.refreshing.lock();
-        let refresh = {
-            let s = self.session.lock();
-            if s.generation != generation {
-                return Ok(());
+        self.oauth.refresh(generation, |refresh| {
+            if refresh.is_empty() {
+                return Err(NeedsLogin.into());
             }
-            s.refresh.clone()
-        };
-        if refresh.is_empty() {
-            return Err(NeedsLogin.into());
-        }
-        let fields = vec![
-            ("client_id", self.client_id.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.as_str()),
-        ];
-        let tokens = token_request(&with_secret(fields, self.client_secret.as_deref()))?;
-        let (access, refresh) = {
-            let mut s = self.session.lock();
-            s.access = tokens.access_token;
+            let fields =
+                vec![("client_id", self.client_id.as_str()), ("grant_type", "refresh_token"), ("refresh_token", refresh)];
+            let tokens = token_request(&with_secret(fields, self.client_secret.as_deref()))?;
             // Google sólo devuelve un refresh token nuevo de vez en cuando.
-            if !tokens.refresh_token.is_empty() {
-                s.refresh = tokens.refresh_token;
-            }
-            s.generation += 1;
-            (s.access.clone(), s.refresh.clone())
-        };
-        if let Some(cb) = self.on_refresh.lock().as_ref() {
-            cb(access, refresh);
-        }
-        Ok(())
+            Ok((tokens.access_token, Some(tokens.refresh_token).filter(|r| !r.is_empty())))
+        })
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -478,10 +404,7 @@ impl Client {
             let auth = format!("Bearer {token}");
             http::request(method, &url, &[("Authorization", &auth)], body.map_or(Body::None, Body::Json))
         };
-        let (token, generation) = {
-            let s = self.session.lock();
-            (s.access.clone(), s.generation)
-        };
+        let (token, generation) = self.oauth.access_token();
         let mut resp = send(&token)?;
         if resp.status == 401 {
             self.refresh(generation)?;
@@ -581,15 +504,6 @@ fn pick_ingest(data: &Value) -> Option<Ingest> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn decodes_redirect_query() {
-        let params = query_params("/?state=abc&code=4%2F0AQ-x_y&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fyoutube+x");
-        assert_eq!(params[0], ("state".into(), "abc".into()));
-        assert_eq!(params[1], ("code".into(), "4/0AQ-x_y".into()));
-        assert_eq!(params[2].1, "https://www.googleapis.com/auth/youtube x");
-        assert_eq!(percent_decode("100%"), "100%");
-    }
 
     #[test]
     fn loopback_redirect_returns_code() {

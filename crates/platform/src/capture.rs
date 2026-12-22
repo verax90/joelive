@@ -23,9 +23,10 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSNumber, NSString};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
+use objc2_app_kit::NSRunningApplication;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,27 +40,6 @@ pub trait SampleHandler: Send + Sync + 'static {
 thread_local! {
     /// Muestras entregándose en este hilo (para no bloquear la cola desde ella).
     static IN_CALLBACK: Cell<u32> = const { Cell::new(0) };
-}
-
-struct CallbackGuard;
-
-impl CallbackGuard {
-    fn enter() -> Self {
-        IN_CALLBACK.with(|n| n.set(n.get() + 1));
-        Self
-    }
-}
-
-impl Drop for CallbackGuard {
-    fn drop(&mut self) {
-        IN_CALLBACK.with(|n| n.set(n.get().saturating_sub(1)));
-    }
-}
-
-/// Entrega una muestra al manejador, marcando el hilo mientras dura.
-fn deliver(f: impl FnOnce()) {
-    let _guard = CallbackGuard::enter();
-    crate::from_system(f);
 }
 
 pub struct SinkIvars {
@@ -89,7 +69,7 @@ define_class!(
             // SAFETY: flujo válido durante la llamada; sólo lee su reloj.
             let clock = unsafe { stream.synchronizationClock() };
             let handler = &self.ivars().handler;
-            deliver(|| {
+            crate::deliver(&IN_CALLBACK, || {
                 if kind == SCStreamOutputType::Screen {
                     handler.video(sample, clock.as_deref());
                 } else if kind == SCStreamOutputType::Audio {
@@ -119,7 +99,7 @@ define_class!(
             let ivars = self.ivars();
             // SAFETY: sesión viva (recién cargada del Weak); sólo lee su reloj.
             let clock = ivars.session.as_ref().and_then(Weak::load).and_then(|s| unsafe { s.synchronizationClock() });
-            deliver(|| {
+            crate::deliver(&IN_CALLBACK, || {
                 if ivars.video {
                     ivars.handler.video(sample, clock.as_deref());
                 } else {
@@ -210,8 +190,10 @@ impl Shareable {
 }
 
 /// Pide a ScreenCaptureKit el contenido capturable; `then` se llama una vez
-/// (en una cola del sistema) con el resultado, o `None` si falla.
-pub fn fetch_shareable(then: impl Fn(Option<&Shareable>) + Send + 'static) {
+/// (en una cola del sistema) con el resultado, o `None` si falla. Con
+/// `on_screen_only`, sólo las ventanas visibles y las apps que tienen alguna;
+/// sin él, también las demás (el Centro de notificaciones, para ocultarlo).
+pub fn fetch_shareable(on_screen_only: bool, then: impl Fn(Option<&Shareable>) + Send + 'static) {
     let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         crate::from_system(|| {
             // SAFETY: ScreenCaptureKit pasa objetos válidos durante la llamada (o nulos).
@@ -229,9 +211,69 @@ pub fn fetch_shareable(then: impl Fn(Option<&Shareable>) + Send + 'static) {
     // (se llama en otra cola).
     autoreleasepool(|_| unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &block,
+            true,
+            on_screen_only,
+            &block,
         );
     });
+}
+
+/// App que dibuja los avisos de macOS (banners, alertas y el propio Centro de notificaciones).
+const NOTIFICATION_CENTER: &str = "com.apple.notificationcenterui";
+
+/// Procesos del Centro de notificaciones en marcha, ordenados. Si cambian, se ha
+/// reiniciado y hay que rehacer los filtros que lo ocultan (van por proceso).
+pub fn notification_center_pids() -> Vec<i32> {
+    autoreleasepool(|_| {
+        let id = NSString::from_str(NOTIFICATION_CENTER);
+        let mut pids: Vec<i32> = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id)
+            .iter()
+            .filter(|app| !app.isTerminated())
+            .map(|app| app.processIdentifier())
+            .collect();
+        pids.sort_unstable();
+        pids
+    })
+}
+
+/// Filtro de una pantalla entera. Con `hide_notifications`, sin el Centro de
+/// notificaciones: ni sus ventanas (también las que abra después, porque el
+/// filtro va por app) ni su audio.
+///
+/// # Safety
+/// `display` y `content` son objetos válidos de ScreenCaptureKit.
+unsafe fn display_filter(
+    display: &SCDisplay,
+    content: &SCShareableContent,
+    hide_notifications: bool,
+) -> Retained<SCContentFilter> {
+    let windows = NSArray::<SCWindow>::new();
+    if !hide_notifications {
+        // SAFETY: ver la función.
+        return unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), display, &windows) };
+    }
+    // SAFETY: contenido válido; `bundleIdentifier` se lee como `Option` porque
+    // los procesos sin bundle devuelven `nil` pese a la anotación `nonnull` del SDK.
+    let apps: Vec<Retained<SCRunningApplication>> = unsafe { content.applications() }
+        .iter()
+        .filter(|app| {
+            let id: Option<Retained<NSString>> = unsafe { msg_send![&**app, bundleIdentifier] };
+            id.is_some_and(|id| id.to_string() == NOTIFICATION_CENTER)
+        })
+        .collect();
+    if apps.is_empty() {
+        log::debug!("El Centro de notificaciones no está en marcha: no hay nada que ocultar");
+    }
+    let apps = NSArray::from_retained_slice(&apps);
+    // SAFETY: ver la función; las apps son del mismo contenido que la pantalla.
+    unsafe {
+        SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &apps,
+            &windows,
+        )
+    }
 }
 
 /// Qué capturar.
@@ -246,7 +288,7 @@ pub enum StreamTarget {
 /// Ajustes de una captura de ScreenCaptureKit.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamOptions {
-    /// Tamaño del lienzo: la captura nunca es mayor.
+    /// Tamaño del lienzo; limita la resolución de la captura (ver `capture_scale`).
     pub canvas: (f64, f64),
     /// Intervalo mínimo entre frames.
     pub interval: CMTime,
@@ -259,6 +301,21 @@ pub struct StreamOptions {
     /// Sólo la pantalla pedida: sin ella no se captura otra (al reabrir una
     /// captura en directo, cambiar de pantalla podría enseñar otra cosa).
     pub exact_display: bool,
+    /// En capturas de pantalla y del audio del sistema, sin los avisos de macOS
+    /// (ver `display_filter`). El contenido tiene que incluir las apps sin
+    /// ventanas visibles: `fetch_shareable(false, …)`.
+    pub hide_notifications: bool,
+}
+
+/// Escala (≤ 1) con la que se captura una pantalla de `pixels` píxeles para
+/// un lienzo `canvas`. El límite es el lienzo, pero nunca menos de 4K: así el
+/// compositor reduce con mejor filtro y los recortes no pierden nitidez. Los
+/// recortes se guardan en píxeles de la captura, así que quien los convierta
+/// tiene que usar esta misma escala.
+pub fn capture_scale(pixels: (f64, f64), canvas: (f64, f64)) -> f64 {
+    let cw = if canvas.0.is_finite() { canvas.0.clamp(3840.0, 16384.0) } else { 3840.0 };
+    let ch = if canvas.1.is_finite() { canvas.1.clamp(2160.0, 16384.0) } else { 2160.0 };
+    (cw / pixels.0.max(1.0)).min(ch / pixels.1.max(1.0)).min(1.0)
 }
 
 /// `SCStreamErrorUserStopped`: el usuario paró la captura desde la barra de menús.
@@ -317,19 +374,19 @@ impl ScreenStream {
                         let display = if options.exact_display { exact? } else { exact.or_else(|| displays.iter().next())? };
                         display_id = Some(display.displayID());
                         config.setShowsCursor(*cursor);
-                        let empty = NSArray::<SCWindow>::new();
-                        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+                        display_filter(&display, content, options.hide_notifications)
                     }
                     StreamTarget::Window(id) => {
                         let windows = content.windows();
-                        let window = windows.iter().find(|w| w.windowID() == *id)?;
+                        // Como con `fetch_shareable(true, …)`: una ventana minimizada o
+                        // en otro escritorio no se captura (se espera a que vuelva).
+                        let window = windows.iter().find(|w| w.windowID() == *id && w.isOnScreen())?;
                         config.setShowsCursor(false);
                         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
                     }
                     StreamTarget::SystemAudio => {
                         let display = displays.iter().next()?;
-                        let empty = NSArray::<SCWindow>::new();
-                        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+                        display_filter(&display, content, options.hide_notifications)
                     }
                 };
                 if audio_only {
@@ -346,9 +403,7 @@ impl ScreenStream {
                     if !pw.is_finite() || !ph.is_finite() || pw < 1.0 || ph < 1.0 {
                         return None;
                     }
-                    let cw = if options.canvas.0.is_finite() { options.canvas.0.clamp(3840.0, 16384.0) } else { 3840.0 };
-                    let ch = if options.canvas.1.is_finite() { options.canvas.1.clamp(2160.0, 16384.0) } else { 2160.0 };
-                    let fit = (cw / pw).min(ch / ph).min(1.0);
+                    let fit = capture_scale((pw, ph), options.canvas);
                     config.setCaptureResolution(SCCaptureResolutionType::Best);
                     config.setWidth(((pw * fit).round() as usize).clamp(2, 16384) & !1);
                     config.setHeight(((ph * fit).round() as usize).clamp(2, 16384) & !1);
@@ -514,7 +569,7 @@ fn stop_sc_stream(stream: &SCStream, sink: &SampleSink, has_audio: bool, keep: K
 
 // ---------- AVFoundation ----------
 
-fn media_type(video: bool) -> Option<&'static AVMediaType> {
+pub(crate) fn media_type(video: bool) -> Option<&'static AVMediaType> {
     // SAFETY: constantes inmutables del framework.
     unsafe { if video { AVMediaTypeVideo } else { AVMediaTypeAudio } }
 }
@@ -622,6 +677,68 @@ pub fn connected_device_id(video: bool, id: Option<&str>) -> Option<String> {
             }
             let uid: Option<Retained<NSString>> = msg_send![&*device, uniqueID];
             Some(uid?.to_string())
+        }
+    })
+}
+
+/// Un formato de vídeo que ofrece una cámara o capturadora.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoFormat {
+    pub width: u32,
+    pub height: u32,
+    /// Código de cuatro letras del formato de píxel (p. ej. «420v», «yuvs», «dmb1»).
+    pub pixel_format: String,
+    /// Rangos de fps admitidos: (mínimo, máximo).
+    pub rates: Vec<(f64, f64)>,
+}
+
+/// Formatos de vídeo de una cámara y el que tiene activo ahora mismo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoFormats {
+    pub formats: Vec<VideoFormat>,
+    /// Activo: ancho, alto y fps (`None` si la cámara no los fija).
+    pub active: Option<(u32, u32, Option<f64>)>,
+}
+
+fn four_cc(code: u32) -> String {
+    let text: String = code.to_be_bytes().iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' }).collect();
+    text.trim_end().to_string()
+}
+
+/// Ancho y alto de un formato de vídeo.
+///
+/// SAFETY: `format` es un formato de vídeo válido de AVFoundation.
+unsafe fn format_size(format: &AVCaptureDeviceFormat) -> (u32, u32) {
+    // SAFETY: ver la función.
+    let dims = unsafe { CMVideoFormatDescriptionGetDimensions(&format.formatDescription()) };
+    (dims.width.max(0) as u32, dims.height.max(0) as u32)
+}
+
+/// Formatos de vídeo que ofrece la cámara `id` (o la predeterminada). Vacío si no está conectada.
+pub fn video_formats(id: Option<&str>) -> VideoFormats {
+    autoreleasepool(|_| {
+        let Some(device) = find_device(true, id) else { return VideoFormats::default() };
+        // SAFETY: dispositivo de vídeo válido; sólo se leen sus propiedades.
+        unsafe {
+            let formats = device
+                .formats()
+                .iter()
+                .map(|format| {
+                    let (width, height) = format_size(&format);
+                    let rates = format
+                        .videoSupportedFrameRateRanges()
+                        .iter()
+                        .map(|r| (r.minFrameRate(), r.maxFrameRate()))
+                        .collect();
+                    let pixel_format = four_cc(format.formatDescription().media_sub_type());
+                    VideoFormat { width, height, pixel_format, rates }
+                })
+                .collect();
+            let (width, height) = format_size(&device.activeFormat());
+            let duration = device.activeVideoMinFrameDuration();
+            let valid = duration.flags.contains(CMTimeFlags::Valid) && duration.value > 0 && duration.timescale > 0;
+            let fps = valid.then(|| f64::from(duration.timescale) / duration.value as f64);
+            VideoFormats { formats, active: (width > 0 && height > 0).then_some((width, height, fps)) }
         }
     })
 }
@@ -866,9 +983,7 @@ unsafe fn lock_camera_format(device: &AVCaptureDevice, canvas_height: u32, fps: 
         };
         let mut best: Option<(Retained<AVCaptureDeviceFormat>, (u32, u32), CMTime)> = None;
         for format in formats.iter() {
-            let description = format.formatDescription();
-            let dims = CMVideoFormatDescriptionGetDimensions(&description);
-            let (w, h) = (dims.width.max(0) as u32, dims.height.max(0) as u32);
+            let (w, h) = format_size(&format);
             let Some(duration) = format.videoSupportedFrameRateRanges().iter().find_map(|r| duration_for(&r, fps)) else {
                 continue;
             };
@@ -895,9 +1010,7 @@ unsafe fn lock_camera_format(device: &AVCaptureDevice, canvas_height: u32, fps: 
             return;
         }
         device.setActiveFormat(&format);
-        let auto = objc2::sel!(isAutoVideoFrameRateEnabled);
-        let has_auto: bool = msg_send![device, respondsToSelector: auto];
-        if !(has_auto && device.isAutoVideoFrameRateEnabled()) {
+        if !device.isAutoVideoFrameRateEnabled() {
             device.setActiveVideoMinFrameDuration(duration);
             device.setActiveVideoMaxFrameDuration(duration);
         }
@@ -942,12 +1055,8 @@ impl Drop for CaptureSession {
             _sink: self.sink.clone(),
             queue: self.queue.clone(),
         };
-        if IN_CALLBACK.with(Cell::get) == 0 {
-            teardown.run();
-        } else {
-            // Soltada desde una muestra: esperar a la cola desde ella la bloquearía.
-            crate::process::spawn_detached("midulive-capture-teardown", move || teardown.run());
-        }
+        // Soltada desde una muestra, se cierra en otro hilo.
+        crate::outside_callback(&IN_CALLBACK, "midulive-capture-teardown", move || teardown.run());
     }
 }
 
