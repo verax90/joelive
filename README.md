@@ -1,90 +1,59 @@
 <p align="center">
-  <img src="docs/icon.png" width="128" height="128" alt="Midulive icon">
+  <img src="resources/linux/dev.joedoe.joelive.svg" width="112" height="112" alt="Joelive icon">
 </p>
 
-<h1 align="center">Midulive</h1>
+<h1 align="center">Joelive</h1>
 
 <p align="center">
-  <b>Go live everywhere at once. Native on macOS, light on your Mac.</b><br>
-  A native alternative to OBS, written in Rust.
+  <b>A native streaming app for Linux.</b><br>
+  Based on <a href="https://github.com/midudev/midulive">Midulive</a> by midudev, which is for macOS.
 </p>
 
-<p align="center">
-  <a href="https://github.com/midudev/midulive/releases/latest"><b>Download for macOS</b></a>
-  &nbsp;·&nbsp;
-  <a href="docs/GUIDE.md">Guide</a>
-  &nbsp;·&nbsp;
-  <a href="docs/DEVELOPMENT.md">Build from source</a>
-</p>
+Joelive is a fork of Midulive with its own Linux engine: PipeWire and the desktop portal for the screen, GStreamer and VA-API for video, Vulkan for the canvas. It is not the official Midulive app nor endorsed by its author.
 
-<p align="center">
-  <img src="docs/screenshot.png" alt="Midulive with a horizontal and a vertical canvas, streaming to YouTube, Twitch, Kick and TikTok">
-</p>
+## What works
 
-## Features
-
-- **Multistream** to YouTube, Twitch, Kick, Instagram, TikTok, X, Facebook, LinkedIn or any RTMP server. Encoded once, sent everywhere; a dropped destination reconnects on its own.
-- **Horizontal and vertical at the same time**: a second 9:16 canvas with its own layout for TikTok, Instagram and YouTube Shorts.
-- **Twitch and YouTube built in**: sign in and the stream key sets itself. Both chats in one panel, stream title and category without leaving the app, Twitch Enhanced Broadcasting.
-- **Sources**: screen, window, camera, mic, images, video, text, countdowns, web pages and on-screen chat.
-- **Camera background removal** without a green screen, on the Neural Engine.
-- **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
-- **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
-- **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Midulive on it, showing what's new since the version you had. Never in the middle of a stream.
+- **Several destinations at once**: Twitch, YouTube, Kick, X, Facebook, LinkedIn or any RTMP server. Encoded once, sent to all.
+- **Sources**: screen or window, cameras, video files, images, text, countdowns, lower thirds, chat and Twitch alerts.
+- **Camera background removal** without a green screen, on your own computer.
+- **Scenes** with cut, fade, fade to black or move transitions.
+- **Soundboard** with shortcuts that also work from other apps on GNOME.
+- **Recording** to MP4, with or without streaming.
+- **Import from OBS**: scenes, sources and settings (`joelive --import-obs --dry-run` shows what it would do).
 - In **English and Spanish**.
 
-## Light by design
+## What doesn't work yet
 
-Midulive vs OBS Studio, streaming the same scene (4K screen, 4K camera, microphone and a web overlay):
-
-|                    | Midulive     | OBS Studio 33 | Midulive uses |
-| ------------------ | ------------ | ------------- | ------------- |
-| CPU (one core)     | **27 %**     | 37 %          | 27 % less     |
-| Memory             | **659 MB**   | 1,579 MB      | 58 % less     |
-| GPU time           | **73 ms/s**  | 120 ms/s      | 39 % less     |
-| Threads            | **46**       | 131           | 65 % less     |
-
-<sub>Apple M4 Max. H.264 1080p30 at 6000 kbps CBR, hardware encoder, to a local RTMP server; average of 60 s. OBS Studio 33.0.3 with the OpenGL renderer; web overlay processes included.</sub>
-
-Video never touches the CPU: capture, compositing (Metal), preview and hardware encoding (VideoToolbox) share the same GPU buffers. When nothing on screen changes, nothing is redrawn. No Electron, no Chromium, no ffmpeg.
+- The vertical canvas: Instagram and TikTok get the landscape picture.
+- Web pages as a source.
+- HEVC, Twitch Enhanced Broadcasting and a separate recording quality: the recording is the stream's video.
+- Mouse buttons as shortcuts.
+- Signing in to Twitch or YouTube needs your own app credentials; a stream key always works.
 
 ## Install
 
-With [Homebrew](https://brew.sh):
+On Ubuntu 24.04 or later, with Wayland and PipeWire:
 
 ```sh
-brew install --cask midudev/tap/midulive
+sudo apt install ./joelive_0.1.0_amd64.deb
 ```
 
-Or by hand:
-
-1. Download the latest `Midulive-…-macos-arm64.zip` (Apple Silicon) or `Midulive-…-macos-x86_64.zip` (Intel, beta) from [Releases](https://github.com/midudev/midulive/releases/latest).
-2. Unzip it and move **Midulive** to Applications.
-3. Open it, add your stream keys in **Settings → Stream** (`⌘,`) and hold **Start Streaming**.
-
-Requires macOS 15 or later. On macOS 14, use [Midulive 0.4.0](https://github.com/midudev/midulive/releases/tag/v0.4.0).
-
-> [!WARNING]
-> The Intel version is a **beta**. So far it has only been tested with Rosetta on Apple Silicon, not on a real Intel Mac. Record a test before going live and [report any problem](https://github.com/midudev/midulive/issues). Without a hardware encoder it falls back to the CPU, and background removal is heavier because there is no Neural Engine.
+Video is encoded on the GPU through VA-API (Intel and AMD) and on the CPU with x264 when that isn't available. Very recent Intel GPUs may need a newer `intel-media-va-driver` than the one in Ubuntu 24.04.
 
 ## Build from source
 
 ```sh
-git clone https://github.com/midudev/midulive && cd midulive
-cargo run --release
+sudo apt install build-essential clang pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libvulkan-dev
+cargo build --release
+scripts/package-deb.sh        # dist/joelive_<version>_<arch>.deb
 ```
 
-Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Development](docs/DEVELOPMENT.md#platform-credentials).
+## Files
 
-## Thanks
-
-To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Midulive is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.
+- Settings: `~/.config/Joelive/config.json`. It holds your stream keys: don't share it.
+- Log: `~/.local/state/Joelive/joelive.log`.
 
 ## License
 
-Midulive is free software under the [GNU GPL v3](LICENSE), with two [additional terms](NOTICE.md):
-
-- **Credit**: anything built from Midulive must say *"Based on Midulive by midudev"* in its About window.
-- **Name and icon**: forks need their own name and icon. See [TRADEMARKS.md](TRADEMARKS.md).
-
-Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Platform logos are trademarks of their owners.
+[GNU GPL v3](LICENSE) with the [additional terms](NOTICE.md) of Midulive. Based on Midulive by midudev (https://github.com/midudev/midulive). Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md); platform logos are trademarks of their owners.

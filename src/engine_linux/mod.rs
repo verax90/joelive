@@ -29,6 +29,7 @@ pub mod segment;
 pub mod sounds;
 pub mod sys;
 pub mod text;
+mod usage;
 pub mod video;
 pub mod video_encoder;
 #[path = "../engine/voice.rs"]

@@ -14,6 +14,23 @@ pub fn is_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// Segundos de CPU (usuario y sistema) gastados por el proceso, con todos sus hilos.
+pub fn cpu_time_secs() -> f64 {
+    // El núcleo da siempre estos tiempos en centésimas (USER_HZ).
+    const TICKS_PER_SEC: f64 = 100.0;
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // El nombre (campo 2) va entre paréntesis y puede tener espacios: se cuenta
+    // desde el último. utime y stime son los campos 14 y 15.
+    let after_name = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+    let ticks: u64 = after_name.split_whitespace().skip(11).take(2).filter_map(|v| v.parse::<u64>().ok()).sum();
+    ticks as f64 / TICKS_PER_SEC
+}
+
+/// Bytes de memoria física que ocupa el proceso.
+pub fn phys_footprint() -> Option<u64> {
+    proc_kib("/proc/self/status", "VmRSS").map(|k| k * 1024)
+}
+
 /// Clase de calidad de servicio (QoS) de un hilo. Misma API que en macOS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadQos {
@@ -68,7 +85,12 @@ fn cpuinfo_field(key: &str) -> Vec<String> {
 }
 
 fn meminfo_kib(key: &str) -> Option<u64> {
-    std::fs::read_to_string("/proc/meminfo")
+    proc_kib("/proc/meminfo", key)
+}
+
+/// Un campo «Clave:   123 kB» de un archivo de `/proc`.
+fn proc_kib(file: &str, key: &str) -> Option<u64> {
+    std::fs::read_to_string(file)
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix(key)?.strip_prefix(':')?.trim().strip_suffix("kB")?.trim().parse().ok())
@@ -76,6 +98,18 @@ fn meminfo_kib(key: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn measures_its_own_cpu_and_memory() {
+        let before = super::cpu_time_secs();
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed().as_millis() < 300 {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        assert!(super::cpu_time_secs() - before > 0.05);
+        assert!(super::phys_footprint().unwrap() > 1 << 20);
+    }
+
     #[test]
     fn reads_the_machine_from_proc() {
         assert!(super::sysctl_u64("hw.memsize").unwrap() > 512 << 20);

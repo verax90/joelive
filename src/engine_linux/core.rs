@@ -326,6 +326,7 @@ struct Inner {
     /// Tamaño nativo de cada fuente con imagen (ver `native_size`).
     native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
     gpu: Mutex<GpuSampler>,
+    usage: Mutex<super::usage::UsageSampler>,
     scene: Mutex<Arc<Scene>>,
     transition: Mutex<TransitionSettings>,
     active_transition: Mutex<Option<Transition>>,
@@ -371,6 +372,7 @@ impl Engine {
             chat_rect: Mutex::default(),
             native_sizes: Mutex::default(),
             gpu: Mutex::default(),
+            usage: Mutex::default(),
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             transition: Mutex::new(config.transition),
             active_transition: Mutex::default(),
@@ -398,6 +400,8 @@ impl Engine {
         let engine = Self { inner: Arc::new(inner) };
         engine.spawn_render();
         engine.sync_screen();
+        engine.sync_cameras();
+        engine.sync_videos();
         engine.apply_audio(&config.audio);
         (engine, rx)
     }
@@ -1130,8 +1134,11 @@ impl Engine {
     pub fn stats(&self) -> Stats {
         let renderer = self.inner.renderer.lock().clone();
         let gpu = self.inner.gpu.lock().sample(&renderer);
+        let (cpu_percent, mem_mb) = self.inner.usage.lock().sample();
         let mut stats = Stats {
             gpu,
+            cpu_percent,
+            mem_mb,
             render_fps: self.inner.render_fps_x100.load(Ordering::Relaxed) as f32 / 100.0,
             frames_lagged: self.inner.frames_lagged.load(Ordering::Relaxed),
             ..Stats::default()
@@ -1324,4 +1331,20 @@ pub(crate) use test_server::fake_server;
 /// `StreamInfo` (de `flv.rs`, compartido con macOS) no es `Clone`.
 fn copy_info(info: &StreamInfo) -> StreamInfo {
     StreamInfo { ..*info }
+}
+
+#[cfg(test)]
+#[test]
+fn starts_the_videos_of_the_first_scene() {
+    let mut config = Config::default();
+    config.audio.mic_enabled = false;
+    config.audio.system_enabled = false;
+    // Basta con que lo intente: el archivo no existe.
+    let kind = SourceKind::Video { path: "/no/existe.mp4".into(), looping: true, muted: true };
+    let source = crate::config::Source::new("Vídeo", kind, (1920, 1080));
+    let id = source.id;
+    config.scenes[0].sources.push(source);
+    let (engine, _preview) = Engine::new(&config);
+    assert!(engine.inner.videos.lock().contains_key(&id));
+    assert!(engine.stats().mem_mb > 1.0);
 }
