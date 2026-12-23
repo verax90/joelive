@@ -1747,10 +1747,24 @@ impl MainView {
     /// Otro perfil igual que el abierto, y pasa a él.
     #[cfg(target_os = "linux")]
     pub fn new_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let profile = crate::profiles::Profile::of(&self.config);
+        self.create_profile(name, profile, window, cx);
+    }
+
+    /// Un perfil de cero: una escena vacía y los ajustes de fábrica, y pasa a él.
+    #[cfg(target_os = "linux")]
+    pub fn new_blank_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let mut profile = crate::profiles::Profile::of(&Config::default());
+        // Dónde se graba es del equipo, no del perfil.
+        profile.output.record_dir = self.config.output.record_dir.clone();
+        self.create_profile(name, profile, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_profile(&mut self, name: String, profile: crate::profiles::Profile, window: &mut Window, cx: &mut Context<Self>) {
         if !self.profiles_free(window, cx) {
             return;
         }
-        let profile = crate::profiles::Profile::of(&self.config);
         let created = crate::profiles::check_name(&name, &self.profile_names()).and_then(|name| {
             self.keep_profile()?;
             crate::profiles::save(&name, &profile)?;

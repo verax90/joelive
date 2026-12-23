@@ -44,6 +44,18 @@ pub fn menu_button(main: &Entity<MainView>, current: String) -> impl IntoElement
                     );
                     let _ = m;
                 }))
+                .item(item(tr("Nuevo perfil vacío…", "New empty profile…"), |m, window, cx| {
+                    dialogs::ask_name(
+                        tr("Nuevo perfil vacío", "New empty profile"),
+                        tr("Nombre del perfil", "Profile name"),
+                        String::new(),
+                        tr("Crear", "Create"),
+                        window,
+                        cx,
+                        |m, name, window, cx| m.new_blank_profile(name, window, cx),
+                    );
+                    let _ = m;
+                }))
                 .item(item(tr("Cambiar el nombre…", "Rename…"), |m, window, cx| {
                     dialogs::ask_name(
                         tr("Cambiar el nombre del perfil", "Rename the profile"),

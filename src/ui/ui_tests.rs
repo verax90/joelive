@@ -1188,6 +1188,17 @@ fn profiles_from_the_account_replace_the_local_ones(cx: &mut TestAppContext) {
             assert!(m.profile_names().contains(&"Charla".to_string()));
             assert_eq!(crate::profiles::load("Charla").unwrap().output.video_bitrate_kbps, 3333);
 
+            // Uno de cero: una escena vacía y la calidad de fábrica; el anterior queda guardado.
+            let scenes = m.config.scenes.clone();
+            m.new_blank_profile("De cero".into(), window, cx);
+            assert_eq!(m.profile_name(), "De cero");
+            assert_eq!(m.config.scenes.len(), 1);
+            assert!(m.config.scenes[0].sources.is_empty());
+            assert_eq!(m.config.output.video_bitrate_kbps, Config::default().output.video_bitrate_kbps);
+            assert_eq!(m.config.output.record_dir, record_dir);
+            m.switch_profile(&first, window, cx);
+            assert_eq!(m.config.scenes, scenes);
+
             // Sin cuenta conectada no hay nada que subir ni traer: avisa y no rompe.
             m.upload_profile(window, cx);
             m.download_profiles(window, cx);
