@@ -42,7 +42,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 On Ubuntu 24.04 or later, with Wayland and PipeWire:
 
 ```sh
-sudo apt install ./joelive_0.1.0_amd64.deb
+sudo apt install ./joelive_0.1.1_amd64.deb
 ```
 
 Video is encoded on the GPU through VA-API (Intel and AMD) and on the CPU with x264 when that isn't available. Very recent Intel GPUs may need a newer `intel-media-va-driver` than the one in Ubuntu 24.04.
