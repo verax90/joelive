@@ -5,7 +5,7 @@ use super::main_view::MainView;
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 
 pub fn menu_button(main: &Entity<MainView>, current: String) -> impl IntoElement {
