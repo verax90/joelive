@@ -35,7 +35,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - Web pages as a source.
 - HEVC and Twitch Enhanced Broadcasting.
 - Mouse buttons as shortcuts.
-- Signing in to Twitch or YouTube needs your own app credentials; a stream key always works.
+- Signing in to YouTube needs your own Google OAuth client (Settings › Stream); a stream key always works. The `.deb` of the releases can sign in to Twitch; a build of your own needs a Twitch Client ID (`MIDULIVE_TWITCH_CLIENT_ID` at build time, or `~/.config/Joelive/twitch-client-id`).
 
 ## Install
 
