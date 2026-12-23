@@ -25,7 +25,19 @@ struct RecorderDelivery {
     /// dependen de él se descartan hasta el siguiente keyframe.
     awaiting_keyframe: bool,
     last_keyframe_req: Option<std::time::Instant>,
+    /// En pausa no se graba nada (las cabeceras sí pasan).
+    paused: bool,
+    /// Tras la pausa se sigue en el primer keyframe.
+    resuming: bool,
+    /// Lo que se ha quitado de los tiempos: las pausas no dejan hueco en el archivo.
+    skipped_ms: u32,
+    /// Tiempo (ya sin pausas) de lo último grabado, y el más bajo que vale tras una pausa.
+    last_ts: Option<u32>,
+    floor_ts: Option<u32>,
 }
+
+/// Lo que separa lo último de antes de una pausa de lo primero de después.
+const RESUME_GAP_MS: u32 = 33;
 
 impl RecorderDelivery {
     fn flush_headers(&mut self, tx: &Sender<MediaPacket>) -> std::result::Result<(), crossbeam_channel::TrySendError<MediaPacket>> {
@@ -121,6 +133,16 @@ impl Recorder {
         Ok(Self { tx, path, bytes, error, dropped: AtomicU64::new(0), delivery })
     }
 
+    /// Pausa o reanuda. Al reanudar hace falta un keyframe: quien llama lo pide.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn set_paused(&self, paused: bool) {
+        let mut delivery = self.delivery.lock();
+        if delivery.paused != paused {
+            delivery.paused = paused;
+            delivery.resuming = !paused;
+        }
+    }
+
     pub fn push(&self, pkt: &MediaPacket) {
         if pkt.track != 0 || pkt.kind == PacketKind::Script {
             return;
@@ -133,6 +155,33 @@ impl Recorder {
             return;
         }
         let video_frame = pkt.kind == PacketKind::Video;
+        if delivery.paused {
+            return;
+        }
+        if delivery.resuming {
+            if !(video_frame && pkt.keyframe) {
+                return;
+            }
+            // Este keyframe va justo detrás de lo último grabado.
+            if let Some(last) = delivery.last_ts {
+                let floor = last.wrapping_add(RESUME_GAP_MS);
+                delivery.skipped_ms = pkt.ts_ms.wrapping_sub(floor);
+                delivery.floor_ts = Some(floor);
+            }
+            delivery.resuming = false;
+        }
+        let ts_ms = pkt.ts_ms.wrapping_sub(delivery.skipped_ms);
+        // Audio de antes del keyframe que llega después: caería sobre lo ya grabado.
+        if !video_frame && delivery.floor_ts.is_some_and(|floor| (ts_ms.wrapping_sub(floor) as i32) < 0) {
+            return;
+        }
+        let shifted;
+        let pkt = if delivery.skipped_ms == 0 {
+            pkt
+        } else {
+            shifted = MediaPacket { ts_ms, ..pkt.clone() };
+            &shifted
+        };
         if video_frame && !pkt.keyframe && delivery.awaiting_keyframe {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -152,7 +201,11 @@ impl Recorder {
             delivery.awaiting_keyframe = true;
             return;
         }
-        match self.tx.try_send(pkt.clone()) {
+        let sent = self.tx.try_send(pkt.clone());
+        if sent.is_ok() && delivery.last_ts.is_none_or(|last| (ts_ms.wrapping_sub(last) as i32) > 0) {
+            delivery.last_ts = Some(ts_ms);
+        }
+        match sent {
             Ok(()) if video_frame && pkt.keyframe => {
                 delivery.awaiting_keyframe = false;
                 delivery.last_keyframe_req = None;
@@ -1191,6 +1244,49 @@ mod tests {
         recorder.push(&frame(false, 132));
         assert_eq!(rx.try_recv().unwrap().ts_ms, 132);
         assert_eq!(recorder.dropped.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_pause_leaves_no_gap_and_resumes_on_a_keyframe() {
+        let (tx, rx) = bounded(64);
+        let recorder = Recorder {
+            tx, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
+            dropped: AtomicU64::new(0), delivery: Arc::default(),
+        };
+        let frame = |key: bool, ts: u32| flv::video_frame(&[1; 10], key, ts, 0, false);
+        let audio = |ts: u32| flv::audio_frame(&[3; 8], ts);
+        let mut got = Vec::new();
+        let mut drain = |got: &mut Vec<(char, u32)>| {
+            while let Ok(p) = rx.try_recv() {
+                got.push((if p.kind == PacketKind::Audio { 'a' } else if p.keyframe { 'K' } else { 'v' }, p.ts_ms));
+            }
+        };
+        for pkt in [frame(true, 1000), audio(1010), frame(false, 1033), audio(1040)] {
+            recorder.push(&pkt);
+        }
+        recorder.set_paused(true);
+        recorder.set_paused(true); // repetido: no cambia nada
+        for pkt in [frame(false, 1066), audio(1070), frame(true, 3000)] {
+            recorder.push(&pkt);
+        }
+        recorder.set_paused(false);
+        // Hasta el keyframe no entra nada; el audio de antes de él que llega tarde, tampoco.
+        for pkt in [frame(false, 9000), audio(9010), frame(true, 9033), audio(9020), audio(9040), frame(false, 9066)] {
+            recorder.push(&pkt);
+        }
+        drain(&mut got);
+        assert_eq!(
+            got,
+            vec![('K', 1000), ('a', 1010), ('v', 1033), ('a', 1040), ('K', 1073), ('a', 1080), ('v', 1106)]
+        );
+        // Una segunda pausa se suma a la primera.
+        got.clear();
+        recorder.set_paused(true);
+        recorder.set_paused(false);
+        recorder.push(&frame(true, 20_000));
+        drain(&mut got);
+        assert_eq!(got, vec![('K', 1139)]);
+        assert_eq!(recorder.dropped.load(Ordering::Relaxed), 0, "lo de la pausa no cuenta como perdido");
     }
 
     #[test]

@@ -214,7 +214,7 @@ macro_rules! lucide_icons {
 }
 
 const LUCIDE_EXTRA: &[(&str, &[u8])] =
-    lucide_icons!["audio-lines", "columns-3", "external-link", "globe", "id-card", "keyboard", "panel-right", "redo-2", "refresh-cw", "rewind", "search", "trash", "undo-2"];
+    lucide_icons!["audio-lines", "columns-3", "external-link", "globe", "id-card", "keyboard", "panel-right", "pause", "play", "redo-2", "refresh-cw", "rewind", "search", "trash", "undo-2"];
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {

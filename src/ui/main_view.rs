@@ -1688,6 +1688,14 @@ impl MainView {
         cx.notify();
     }
 
+    /// Pausa la grabación o la reanuda.
+    #[cfg(target_os = "linux")]
+    pub fn toggle_record_pause(&mut self, cx: &mut Context<Self>) {
+        self.engine.set_record_paused(!self.engine.is_record_paused());
+        self.stats = self.engine.stats();
+        cx.notify();
+    }
+
     /// Simula un arrastre completo en el preview (coordenadas de lienzo).
     #[cfg(test)]
     pub fn test_drag(&mut self, from: (f32, f32), to: (f32, f32), free: bool, cx: &mut Context<Self>) {
@@ -2258,7 +2266,8 @@ impl Render for TopBar {
                         el.child(badge(trf!("EN VIVO  {}", "LIVE  {}", format_clock(stats.stream_secs)), palette::live()))
                     })
                     .when(stats.recording, |el| {
-                        el.child(badge(format!("REC  {}", format_clock(stats.record_secs)), palette::live()))
+                        let (label, color) = record_badge(stats);
+                        el.child(badge(format!("{label}  {}", format_clock(stats.record_secs)), color))
                     })
                     .map(|el| {
                         if !m.config.vertical.enabled {
@@ -3538,6 +3547,11 @@ pub fn format_count(n: u64) -> String {
     out
 }
 
+/// Cómo se anuncia la grabación: en marcha o en pausa.
+fn record_badge(stats: &Stats) -> (&'static str, Hsla) {
+    if stats.record_paused { (tr("PAUSA", "PAUSED"), palette::warn()) } else { ("REC", palette::live()) }
+}
+
 /// Cada cuenta atrás de todas las escenas y si se ve (visible en la escena activa).
 fn countdowns_shown(config: &Config) -> HashMap<u64, bool> {
     config
@@ -4283,6 +4297,24 @@ impl Dock {
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.
     /// Sólo sale si alguna escena tiene una fuente «Repetición».
     #[cfg(target_os = "linux")]
+    /// Junto a «Detener grabación»: pausar y seguir en el mismo archivo.
+    #[cfg(target_os = "linux")]
+    fn pause_button(&self, m: &MainView) -> Option<Div> {
+        let paused = m.stats.record_paused;
+        m.stats.recording.then(|| {
+            let button = Button::new("pause-record")
+                .map(|b| if paused { b.primary() } else { b.outline() })
+                .icon(lucide(if paused { "play" } else { "pause" }))
+                .tooltip(if paused {
+                    tr("Seguir grabando en el mismo vídeo", "Go on recording in the same video")
+                } else {
+                    tr("Pausar la grabación", "Pause the recording")
+                })
+                .on_click(on(&self.main, |m, _: &ClickEvent, _, cx| m.toggle_record_pause(cx)));
+            div().flex_none().debug_selector(|| "pause-record".into()).child(button)
+        })
+    }
+
     fn replay_button(&self, m: &MainView) -> Option<Div> {
         let used = m.config.scenes.iter().flat_map(|s| &s.sources).any(|s| matches!(s.kind, SourceKind::Replay(_)));
         let (live, replaying) = (m.stats.streaming || m.stats.recording, m.stats.replaying);
@@ -4421,7 +4453,7 @@ impl Dock {
             })
             .child(h_flex().w_full().gap_2().child(div().flex_1().min_w_0().child(record)).map(|row| {
                 #[cfg(target_os = "linux")]
-                let row = row.children(self.replay_button(m));
+                let row = row.children(self.pause_button(m)).children(self.replay_button(m));
                 row
             }))
             .child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu))
@@ -4572,10 +4604,10 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
             el.child(item(
                 Some(AppIcon::Record.icon()),
                 steady(
-                    format!("REC {} · {}", format_clock(s.record_secs), format_bytes(s.record_bytes)),
-                    "REC 00:00:00 · 000.0 MB",
+                    format!("{} {} · {}", record_badge(s).0, format_clock(s.record_secs), format_bytes(s.record_bytes)),
+                    "PAUSA 00:00:00 · 000.0 MB",
                 ),
-                palette::live(),
+                record_badge(s).1,
             ))
         })
         .when(s.frames_failed > 0, |el| {

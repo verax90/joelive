@@ -315,6 +315,8 @@ pub struct Stats {
     pub recording: bool,
     pub stream_secs: u64,
     pub record_secs: u64,
+    /// La grabación está en pausa (`record_secs` no cuenta las pausas).
+    pub record_paused: bool,
     pub frames_encoded: u64,
     pub frames_lagged: u64,
     /// Frames que el codificador no pudo procesar.
