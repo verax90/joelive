@@ -95,6 +95,8 @@ enum TexKey {
     Feed(u64, u64),
     /// Panel de fondo de una fuente «Chat»: tamaño y estilo.
     Panel(u32, u32, String),
+    /// La repetición en marcha.
+    Replay,
     /// Tarjeta de un rótulo, por id de la fuente.
     Third(u64),
 }
@@ -712,6 +714,13 @@ impl GpuCompositor {
                     quads.push((Quad { dst: ndc(rect, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
                     continue;
                 }
+                SourceKind::Replay(_) => {
+                    let (Some((_, shown)), Some(Some(tex))) = (&frames.replay, self.textures.get(&TexKey::Replay)) else { continue };
+                    let (fit, _) = contain(rect, (tex.width as f32, tex.height as f32));
+                    let color = [opacity * shown; 4];
+                    quads.push((Quad { dst: ndc(fit, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::Replay));
+                    continue;
+                }
                 SourceKind::Visualizer(v) => {
                     let levels = frames.spectrum.unwrap_or([0.0; super::spectrum::BANDS]);
                     visualizer_quads(v, &levels, rect, opacity, (cw, ch), &mut quads);
@@ -810,6 +819,10 @@ impl GpuCompositor {
         self.textures.retain(|key, _| !matches!(key, TexKey::Video(id) if !frames.videos.contains_key(id)));
         for (id, frame) in &frames.videos {
             self.update_frame(TexKey::Video(*id), frame);
+        }
+        match &frames.replay {
+            Some((frame, _)) => self.update_frame(TexKey::Replay, frame),
+            None => drop(self.textures.remove(&TexKey::Replay)),
         }
         let full = [-1.0, 1.0, 1.0, -1.0];
         let whole = [0.0, 0.0, 1.0, 1.0];

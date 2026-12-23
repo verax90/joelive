@@ -41,7 +41,7 @@ actions!(
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
         ToggleChatPanel, ChatZoomIn, ChatZoomOut, Sound1, Sound2, Sound3, Sound4, Sound5, Sound6, Sound7, Sound8, Sound9,
-        StopSounds, CheckForUpdates
+        StopSounds, PlayReplay, CheckForUpdates
     ]
 );
 
@@ -212,7 +212,7 @@ macro_rules! lucide_icons {
 }
 
 const LUCIDE_EXTRA: &[(&str, &[u8])] =
-    lucide_icons!["audio-lines", "external-link", "globe", "id-card", "keyboard", "panel-right", "redo-2", "refresh-cw", "search", "trash", "undo-2"];
+    lucide_icons!["audio-lines", "external-link", "globe", "id-card", "keyboard", "panel-right", "redo-2", "refresh-cw", "rewind", "search", "trash", "undo-2"];
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
@@ -330,6 +330,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(shortcut!("alt-8"), Sound8, None),
         KeyBinding::new(shortcut!("alt-9"), Sound9, None),
         KeyBinding::new(shortcut!("alt-0"), StopSounds, None),
+        #[cfg(target_os = "linux")]
+        KeyBinding::new(shortcut!("alt-r"), PlayReplay, None),
         KeyBinding::new("backspace", DeleteSelected, Some("Joelive")),
         KeyBinding::new("delete", DeleteSelected, Some("Joelive")),
         KeyBinding::new("left", NudgeLeft, Some("Joelive")),

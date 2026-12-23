@@ -900,6 +900,30 @@ pub enum SourceKind {
     LowerThird(LowerThird),
     /// «Visualizador»: barras que se mueven con lo que suena en el directo.
     Visualizer(Visualizer),
+    /// «Repetición»: los últimos segundos del directo, cuando se piden.
+    Replay(ReplaySource),
+}
+
+/// Una repetición de la jugada.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReplaySource {
+    pub secs: u32,
+    /// Velocidad, en porcentaje.
+    pub speed: u32,
+    /// Guarda además el clip en la carpeta de grabaciones.
+    pub save: bool,
+}
+
+impl ReplaySource {
+    pub const SECS: [u32; 5] = [5, 10, 15, 20, 30];
+    pub const SPEEDS: [u32; 3] = [25, 50, 100];
+}
+
+impl Default for ReplaySource {
+    fn default() -> Self {
+        Self { secs: 10, speed: 100, save: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1373,6 +1397,7 @@ impl SourceKind {
                 | SourceKind::TwitchAlerts(_)
                 | SourceKind::LowerThird(_)
                 | SourceKind::Visualizer(_)
+                | SourceKind::Replay(_)
         )
     }
 
@@ -1410,6 +1435,7 @@ impl SourceKind {
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
             SourceKind::LowerThird(_) => tr("Rótulo", "Lower third"),
             SourceKind::Visualizer(_) => tr("Visualizador", "Visualizer"),
+            SourceKind::Replay(_) => tr("Repetición", "Replay"),
         }
     }
 }
@@ -2216,6 +2242,10 @@ impl Config {
                         let default = LowerThird::default();
                         l.size = finite_clamp(l.size, default.size, 8.0, 400.0);
                         l.bg_opacity = finite_clamp(l.bg_opacity, default.bg_opacity, 0.0, 1.0);
+                    }
+                    SourceKind::Replay(r) => {
+                        r.secs = r.secs.clamp(ReplaySource::SECS[0], ReplaySource::SECS[4]);
+                        r.speed = r.speed.clamp(ReplaySource::SPEEDS[0], ReplaySource::SPEEDS[2]);
                     }
                     SourceKind::Visualizer(v) => {
                         v.bars = v.bars.clamp(*Visualizer::BARS.start(), *Visualizer::BARS.end());

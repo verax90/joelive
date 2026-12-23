@@ -25,6 +25,7 @@ pub mod gpu_compositor;
 pub mod output;
 #[path = "../engine/recorder.rs"]
 pub mod recorder;
+pub mod replay;
 #[path = "../engine/rtmp.rs"]
 pub mod rtmp;
 pub mod segment;

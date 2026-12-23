@@ -168,6 +168,22 @@ impl Recorder {
     }
 }
 
+/// Escribe de una vez un MP4 con paquetes ya codificados (las repeticiones de Linux).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn write_clip(path: &Path, info: &StreamInfo, headers: &Headers, packets: &[MediaPacket]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        check_free_space(dir)?;
+    }
+    let file = File::create(path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
+    let mut container = Mp4Writer::new(BufWriter::with_capacity(1 << 20, file), info)?;
+    let mut state = Rebase::default();
+    for pkt in headers.video.iter().chain(&headers.audio).chain(packets) {
+        state.feed(pkt, &mut container)?;
+    }
+    container.finish()?;
+    Ok(())
+}
+
 /// Con menos espacio libre que esto se cierra la grabación (aún cabe su índice
 /// y el sistema, y el directo, siguen funcionando con el disco sin llenar).
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -186,7 +202,7 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn unique_path(dir: &Path, ext: &str) -> PathBuf {
+pub(super) fn unique_path(dir: &Path, ext: &str) -> PathBuf {
     let stamp = local_timestamp();
     let mut path = dir.join(format!("Joelive {stamp}.{ext}"));
     let mut n = 2;

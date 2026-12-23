@@ -260,9 +260,10 @@ impl MainView {
                 Ok(()) => cx
                     .spawn(async move |this, cx| {
                         while let Ok(command) = rx.recv().await {
-                            let done = this.update(cx, |this, _| match command {
+                            let done = this.update(cx, |this, cx| match command {
                                 crate::remote::Command::Sound(n) => this.play_sound_number(n),
                                 crate::remote::Command::StopSounds => this.engine.stop_sounds(),
+                                crate::remote::Command::Replay => this.play_replay(cx),
                             });
                             if done.is_err() {
                                 break;
@@ -1052,13 +1053,54 @@ impl MainView {
         }
     }
 
+    /// Pide la repetición de los últimos segundos, o para la que esté en marcha.
+    #[cfg(target_os = "linux")]
+    pub fn play_replay(&mut self, cx: &mut Context<Self>) {
+        let notify = |notification: Notification, cx: &mut App| {
+            if let Some(window) = cx.windows().first().copied() {
+                window.update(cx, |_, window, cx| window.push_notification(notification, cx)).ok();
+            }
+        };
+        let failed = |e: anyhow::Error| Notification::warning(format!("{e:#}")).title(tr("Sin repetición", "No replay"));
+        if self.engine.stats().replaying {
+            self.engine.stop_replay();
+        } else {
+            match self.engine.play_replay(&self.config) {
+                Ok(result) => cx
+                    .spawn(async move |this, cx| {
+                        let Ok(result) = result.recv().await else { return };
+                        this.update(cx, |this, cx| {
+                            this.stats = this.engine.stats();
+                            cx.notify();
+                            match result {
+                                Ok(Some(path)) => {
+                                    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                                    let saved = Notification::success(name)
+                                        .title(tr("Clip guardado", "Clip saved"))
+                                        .on_click(move |_, _, cx| cx.reveal_path(&path));
+                                    cx.defer(move |cx| notify(saved, cx));
+                                }
+                                Ok(None) => {}
+                                Err(e) => cx.defer(move |cx| notify(failed(e), cx)),
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach(),
+                Err(e) => cx.defer(move |cx| notify(failed(e), cx)),
+            }
+        }
+        self.stats = self.engine.stats();
+        cx.notify();
+    }
+
     /// Crea en GNOME los atajos Ctrl+Alt+1…9 / Ctrl+Alt+0 de la botonera.
     #[cfg(target_os = "linux")]
     pub fn install_sound_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let notification = match crate::remote::gnome::install(&crate::remote::gnome::executable()) {
             Ok(()) => Notification::success(tr(
-                "Ctrl+Alt+1…9 tocan los 9 primeros sonidos y Ctrl+Alt+0 los para, aunque estés en otra app. Puedes cambiarlos en Configuración → Teclado.",
-                "Ctrl+Alt+1…9 play the first 9 sounds and Ctrl+Alt+0 stops them, even from another app. Change them in Settings → Keyboard.",
+                "Ctrl+Alt+1…9 tocan los 9 primeros sonidos, Ctrl+Alt+0 los para y Ctrl+Alt+R lanza la repetición, aunque estés en otra app. Puedes cambiarlos en Configuración → Teclado.",
+                "Ctrl+Alt+1…9 play the first 9 sounds, Ctrl+Alt+0 stops them and Ctrl+Alt+R plays the replay, even from another app. Change them in Settings → Keyboard.",
             ))
             .title(tr("Atajos creados", "Shortcuts created")),
             Err(e) => Notification::error(format!("{e:#}")).title(tr("No se pudieron crear los atajos", "Couldn't create the shortcuts")),
@@ -1995,6 +2037,11 @@ impl Render for Shell {
             .on_action(on(main, |m, _: &Sound8, _, _| m.play_sound_number(8)))
             .on_action(on(main, |m, _: &Sound9, _, _| m.play_sound_number(9)))
             .on_action(on(main, |m, _: &StopSounds, _, _| m.engine.stop_sounds()))
+            .map(|el| {
+                #[cfg(target_os = "linux")]
+                let el = el.on_action(on(main, |m, _: &super::PlayReplay, _, cx| m.play_replay(cx)));
+                el
+            })
             .child(AnyView::from(self.top.clone()).cached(top_style))
             .child(
                 div()
@@ -3366,6 +3413,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
         SourceKind::LowerThird(_) => lucide("id-card"),
         SourceKind::Visualizer(_) => lucide("audio-lines"),
+        SourceKind::Replay(_) => lucide("rewind"),
     }
 }
 
@@ -3453,6 +3501,7 @@ impl Dock {
                     .item(item(tr("Rótulo", "Lower third"), lucide("id-card"), dialogs::NewSource::LowerThird))
                     .when(cfg!(target_os = "linux"), |menu| {
                         menu.item(item(tr("Visualizador de música", "Music visualizer"), lucide("audio-lines"), dialogs::NewSource::Visualizer))
+                            .item(item(tr("Repetición", "Replay"), lucide("rewind"), dialogs::NewSource::Replay))
                     })
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
@@ -4047,6 +4096,28 @@ impl Dock {
     }
 
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.
+    /// Sólo sale si alguna escena tiene una fuente «Repetición».
+    #[cfg(target_os = "linux")]
+    fn replay_button(&self, m: &MainView) -> Option<Div> {
+        let used = m.config.scenes.iter().flat_map(|s| &s.sources).any(|s| matches!(s.kind, SourceKind::Replay(_)));
+        let (live, replaying) = (m.stats.streaming || m.stats.recording, m.stats.replaying);
+        used.then(|| {
+            let button = Button::new("replay")
+                .map(|b| if replaying { b.primary() } else { b.outline() })
+                .icon(if replaying { Icon::new(IconName::Square) } else { lucide("rewind") })
+                .tooltip(if replaying {
+                    tr("Parar la repetición (Ctrl+Alt+R)", "Stop the replay (Ctrl+Alt+R)")
+                } else if live {
+                    tr("Repetición: muestra los últimos segundos (Ctrl+Alt+R)", "Replay: shows the last few seconds (Ctrl+Alt+R)")
+                } else {
+                    tr("Repetición: funciona mientras emites o grabas", "Replay: works while you're streaming or recording")
+                })
+                .disabled(!live && !replaying)
+                .on_click(on(&self.main, |m, _: &ClickEvent, _, cx| m.play_replay(cx)));
+            div().flex_none().debug_selector(|| "replay".into()).child(button)
+        })
+    }
+
     fn controls_panel(&self, m: &MainView, hold: f32, dock: WeakEntity<Dock>, cx: &App) -> Div {
         let main = &self.main;
         let theme = cx.theme();
@@ -4152,7 +4223,11 @@ impl Dock {
                     }));
                 body.child(div().w_full().debug_selector(|| "resync-stream".into()).child(resync))
             })
-            .child(record)
+            .child(h_flex().w_full().gap_2().child(div().flex_1().min_w_0().child(record)).map(|row| {
+                #[cfg(target_os = "linux")]
+                let row = row.children(self.replay_button(m));
+                row
+            }))
             .child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu))
             .child(div().flex_1())
             .child(div().w_full().text_center().text_xs().text_color(theme.muted_foreground).child(summary))

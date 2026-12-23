@@ -153,6 +153,13 @@ pub fn run(args: &[String]) -> i32 {
         cover_id = Some(cover.id);
         scene.sources.push(cover);
     }
+    #[cfg(target_os = "linux")]
+    if flag(args, "--with-replay") {
+        let kind = SourceKind::Replay(crate::config::ReplaySource { secs: 5, speed: 50, save: true });
+        let mut source = Source::new("Repetición", kind, canvas);
+        source.set_rect((canvas.0 as f32 * 0.5, 0.0, canvas.0 as f32 * 0.5, canvas.1 as f32 * 0.5));
+        scene.sources.push(source);
+    }
     if flag(args, "--countdown") {
         // Cuenta atrás de 3 s que arranca ya: permite ver el cambio de texto cada segundo.
         let mut countdown = crate::config::Countdown { duration_secs: 3, ..Default::default() };
@@ -298,6 +305,8 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let resync = flag(args, "--resync");
+    #[cfg(target_os = "linux")]
+    let replay = flag(args, "--with-replay");
     let transition = flag(args, "--transition");
     #[cfg(target_os = "macos")]
     let start = std::time::Instant::now();
@@ -315,6 +324,17 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
             println!("t={}s resincronización solicitada", i + 1);
+        }
+        // --with-replay: a mitad de prueba, los últimos 5 s a media velocidad.
+        #[cfg(target_os = "linux")]
+        if replay && i == secs / 2 {
+            match engine.play_replay(&config).map(|rx| rx.recv_blocking()) {
+                Ok(Ok(Ok(saved))) => println!("t={}s repetición en marcha: {saved:?}", i + 1),
+                other => {
+                    eprintln!("FALLO repetición: {:?}", other.map(|r| r.map(|r| r.map_err(|e| format!("{e:#}")))));
+                    return 1;
+                }
+            }
         }
         // A mitad de prueba se cambia la escena para verificar la recomposición en vivo.
         if i == secs / 2 {

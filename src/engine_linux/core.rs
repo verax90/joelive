@@ -24,6 +24,7 @@ use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::flv::MediaPacket;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers};
 use super::recorder::Recorder;
+use super::replay::{Replay, ReplayBuffer};
 use super::spectrum::Spectrum;
 use super::sys::PixelBuffer;
 use super::video_encoder::{KeyframeRequester, VideoEncoder, VideoEncoderConfig};
@@ -70,6 +71,8 @@ pub struct Stats {
     pub render_fps: f32,
     pub streaming: bool,
     pub recording: bool,
+    /// Hay una repetición en pantalla (o preparándose).
+    pub replaying: bool,
     pub stream_secs: u64,
     pub record_secs: u64,
     pub frames_encoded: u64,
@@ -101,6 +104,9 @@ struct Hub {
     headers: Mutex<Headers>,
     broadcaster: RwLock<Option<Broadcaster>>,
     recorder: RwLock<Option<Recorder>>,
+    replay: Mutex<ReplayBuffer>,
+    /// Segundos que se guardan para las repeticiones (0: ninguno).
+    replay_secs: Arc<AtomicU32>,
 }
 
 impl Hub {
@@ -115,6 +121,7 @@ impl Hub {
         if let Some(r) = self.recorder.read().as_ref() {
             r.push(pkt);
         }
+        self.replay.lock().push(pkt, self.replay_secs.load(Ordering::Relaxed));
     }
 
     fn idle(&self) -> bool {
@@ -187,7 +194,7 @@ struct Track {
 
 impl Track {
     /// Con `record`, el de la grabación con calidad propia.
-    fn open(video: &VideoSettings, config: &Config, record: Option<u32>) -> Result<Self> {
+    fn open(video: &VideoSettings, config: &Config, record: Option<u32>, replay_secs: &Arc<AtomicU32>) -> Result<Self> {
         let output = &config.output;
         let info = StreamInfo {
             width: video.width,
@@ -197,7 +204,7 @@ impl Track {
             audio_kbps: output.audio_bitrate_kbps,
             hevc: false,
         };
-        let hub = Arc::new(Hub::default());
+        let hub = Arc::new(Hub { replay_secs: replay_secs.clone(), ..Hub::default() });
         hub.headers.lock().update(&flv::metadata_packet(&info));
         let to_hub = hub.clone();
         let encoder = VideoEncoder::start(
@@ -294,6 +301,8 @@ pub struct Frames {
     pub live: bool,
     /// Lo que suena, si alguna fuente «Visualizador» lo pide.
     pub spectrum: Option<super::spectrum::Levels>,
+    /// La repetición en marcha y su opacidad, para las fuentes «Repetición».
+    pub replay: Option<(Frame, f32)>,
 }
 
 /// Un mensaje del chat o una alerta en pantalla, y su momento de la animación.
@@ -457,6 +466,11 @@ struct Inner {
     videos: Mutex<HashMap<u64, (String, Option<VideoPlayer>)>>,
     /// Recorte de la persona de las cámaras con «Quitar el fondo», por id.
     cutouts: Mutex<HashMap<String, super::segment::Cutter>>,
+    replay: Mutex<Option<Replay>>,
+    /// Se está preparando una repetición.
+    replay_opening: AtomicBool,
+    /// Lo que pide la fuente «Repetición» más larga de todas las escenas.
+    replay_secs: Arc<AtomicU32>,
     audio: Mutex<AudioSessions>,
     sounds: super::sounds::Sounds,
     /// Con qué se compone (lo actualiza el hilo de render).
@@ -478,6 +492,9 @@ impl Engine {
             chat_messages: Mutex::default(),
             chat: Mutex::default(),
             alert: Mutex::default(),
+            replay: Mutex::default(),
+            replay_opening: AtomicBool::new(false),
+            replay_secs: Arc::new(AtomicU32::new(longest_replay(&config.scenes))),
             sounds: Default::default(),
             chat_rect: Mutex::default(),
             native_sizes: Mutex::default(),
@@ -746,7 +763,62 @@ impl Engine {
         }
     }
 
-    pub fn set_scenes(&self, _scenes: &[Scene]) {}
+    pub fn set_scenes(&self, scenes: &[Scene]) {
+        self.inner.replay_secs.store(longest_replay(scenes), Ordering::Relaxed);
+    }
+
+    /// Muestra los últimos segundos en la fuente «Repetición» de la escena. El
+    /// resultado llega por el canal: la ruta del clip, si se guarda.
+    pub fn play_replay(&self, config: &Config) -> Result<async_channel::Receiver<Result<Option<PathBuf>>>> {
+        let scene = self.inner.scene.lock().clone();
+        let Some(source) = scene.sources.iter().filter(|s| s.visible).find_map(|s| match &s.kind {
+            SourceKind::Replay(r) => Some(r.clone()),
+            _ => None,
+        }) else {
+            bail!(tr("Esta escena no tiene una fuente «Repetición» visible", "This scene has no visible “Replay” source"));
+        };
+        let guard = self.inner.session.lock();
+        let Some(session) = guard.as_ref() else {
+            bail!(tr("Las repeticiones funcionan mientras emites o grabas", "Replays work while you're streaming or recording"));
+        };
+        // La grabación tiene más calidad; vale la emisión si aquélla acaba de empezar.
+        let clips = [&session.record, &session.stream].into_iter().flatten();
+        let best = clips.filter_map(|t| Some((t.hub.replay.lock().clip(source.secs)?, copy_info(&t.info)))).reduce(|a, b| {
+            if b.0.length_ms > a.0.length_ms + 500 { b } else { a }
+        });
+        drop(guard);
+        let Some((clip, info)) = best else {
+            bail!(tr("Aún no hay nada que repetir: espera un par de segundos", "Nothing to replay yet: wait a couple of seconds"));
+        };
+        if self.inner.replay_opening.swap(true, Ordering::AcqRel) {
+            bail!(tr("Ya se está preparando una repetición", "A replay is already on its way"));
+        }
+        let dir = source.save.then(|| config.output.record_dir.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        let inner = self.inner.clone();
+        let spawned = std::thread::Builder::new().name("joelive-replay".into()).spawn(move || {
+            let opened = Replay::open(&clip, &info, dir.as_deref(), f64::from(source.speed) / 100.0);
+            let result = opened.map(|(replay, saved)| {
+                log::info!("Repetición de {:.1} s al {} %", clip.length_ms as f32 / 1000.0, source.speed);
+                // La anterior se cierra fuera del candado.
+                let old = inner.replay.lock().replace(replay);
+                drop(old);
+                saved
+            });
+            inner.replay_opening.store(false, Ordering::Release);
+            let _ = tx.try_send(result);
+        });
+        if let Err(e) = spawned {
+            self.inner.replay_opening.store(false, Ordering::Release);
+            return Err(e.into());
+        }
+        Ok(rx)
+    }
+
+    pub fn stop_replay(&self) {
+        let old = self.inner.replay.lock().take();
+        drop(old);
+    }
 
     pub fn set_source_geometry(&self, id: u64, canvas: Canvas, rect: crate::config::Rect, crop: crate::config::Crop) {
         let mut guard = self.inner.scene.lock();
@@ -906,7 +978,7 @@ impl Engine {
         }
         // Con algo ya en marcha, el lienzo no cambia de tamaño.
         let video = if guard.is_some() { self.inner.video.lock().clone() } else { config.video.clone() };
-        let track = Track::open(&video, config, record)?;
+        let track = Track::open(&video, config, record, &self.inner.replay_secs)?;
         let fresh = guard.is_none();
         if fresh {
             *self.inner.video.lock() = video;
@@ -1020,6 +1092,7 @@ impl Engine {
             let mut frame_count = 0u64;
             let mut last_beat = Instant::now();
             let mut last_adapt = Instant::now();
+            let mut last_tick = None;
             let mut spectrum: Option<(Spectrum, Instant)> = None;
             let mut samples = Vec::new();
             let mut window = Instant::now();
@@ -1050,7 +1123,7 @@ impl Engine {
                 let fps = if eco && session.is_none() { 30 } else { video.fps.max(1) };
                 frame_count += 1;
                 let skip_preview = eco && session.is_some() && frame_count % 2 == 1;
-                let (_, _, next) = super::sys::video_ticks(Instant::now(), fps);
+                let (_, tick, next) = super::sys::video_ticks(Instant::now(), fps);
                 let scene = inner.scene.lock().clone();
                 // Sólo se analiza el sonido si hay un visualizador a la vista.
                 let listens = |s: &Scene| s.sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Visualizer(_)));
@@ -1060,7 +1133,17 @@ impl Engine {
                     inner.mixer.recent(&mut samples);
                     spectrum.update(&samples, super::audio::SAMPLE_RATE, secs)
                 });
+                let replay = {
+                    let mut current = inner.replay.lock();
+                    if current.as_ref().is_some_and(Replay::ended) {
+                        // Cerrarla puede tardar: en otro hilo.
+                        let old = current.take();
+                        let _ = std::thread::Builder::new().name("joelive-replay".into()).spawn(move || drop(old));
+                    }
+                    current.as_mut().and_then(Replay::frame)
+                };
                 let frames = Frames {
+                    replay,
                     spectrum: levels,
                     screen: inner.screen.lock().capture.as_ref().and_then(|c| c.latest()),
                     cameras: inner
@@ -1143,8 +1226,11 @@ impl Engine {
                     }
                 };
 
-                if let (Some((encoders, started)), Some(full)) = (session, composed.full) {
-                    let pts = started.elapsed().as_nanos() as u64;
+                if let (Some((encoders, started)), Some(full)) = (session, composed.full)
+                    && last_tick.replace(tick) != Some(tick)
+                {
+                    // La hora en que tocaba, no la de acabar de componerlo: van a ritmo fijo.
+                    let pts = tick.saturating_duration_since(started).as_nanos() as u64;
                     for encoder in encoders.into_iter().flatten() {
                         encoder.push_bgra(full.clone(), pts, 1_000_000_000 / u64::from(fps));
                     }
@@ -1318,6 +1404,7 @@ impl Engine {
             stats.recording = true;
             stats.record_secs = started.elapsed().as_secs();
         }
+        stats.replaying = self.inner.replay_opening.load(Ordering::Relaxed) || self.inner.replay.lock().is_some();
         stats.record_error = self.inner.last_record_error.lock().lock().clone();
         if let Some(session) = self.inner.session.lock().as_ref() {
             for track in [&session.stream, &session.record].into_iter().flatten() {
@@ -1366,6 +1453,7 @@ impl Engine {
         self.inner.screen.lock().capture = None;
         self.inner.cameras.lock().clear();
         self.inner.videos.lock().clear();
+        self.stop_replay();
         *self.inner.audio.lock() = AudioSessions::default();
         self.inner.mixer.shutdown();
     }
@@ -1507,6 +1595,15 @@ mod test_server {
 pub(crate) use test_server::fake_server;
 
 /// `StreamInfo` (de `flv.rs`, compartido con macOS) no es `Clone`.
+/// Los segundos de la fuente «Repetición» más larga (0 si no hay ninguna).
+fn longest_replay(scenes: &[Scene]) -> u32 {
+    let secs = scenes.iter().flat_map(|s| &s.sources).map(|s| match &s.kind {
+        SourceKind::Replay(r) => r.secs,
+        _ => 0,
+    });
+    secs.max().unwrap_or(0)
+}
+
 fn copy_info(info: &StreamInfo) -> StreamInfo {
     StreamInfo { ..*info }
 }

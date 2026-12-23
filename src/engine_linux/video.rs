@@ -30,6 +30,8 @@ pub struct VideoPlayer {
     audio: Arc<AudioInput>,
     looping: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    /// Llegó al final (sin bucle) o falló.
+    ended: Arc<AtomicBool>,
 }
 
 /// Un sumidero de playbin que acaba en un appsink.
@@ -41,6 +43,30 @@ fn sink_bin(description: &str) -> Result<(gst::Bin, gst_app::AppSink)> {
 
 impl VideoPlayer {
     pub fn start(path: &str, looping: bool, muted: bool, mixer: &Mixer) -> Result<Self> {
+        let player = Self::open(path, looping, muted, Some(mixer))?;
+        player.playbin.set_state(gst::State::Playing).with_context(|| format!("no se pudo abrir «{path}»"))?;
+        log::info!("Vídeo abierto: {path}");
+        Ok(player)
+    }
+
+    /// Reproduce una vez, sin sonido, desde `from` y a `speed` (1 = normal).
+    /// Espera a que el archivo esté listo.
+    pub fn start_clip(path: &str, from: std::time::Duration, speed: f64) -> Result<Self> {
+        let player = Self::open(path, false, true, None)?;
+        player.playbin.set_state(gst::State::Paused).with_context(|| format!("no se pudo abrir «{path}»"))?;
+        let (ready, _, _) = player.playbin.state(gst::ClockTime::from_seconds(5));
+        ready.with_context(|| format!("no se pudo preparar «{path}»"))?;
+        let from = gst::ClockTime::from_nseconds(from.as_nanos() as u64);
+        player
+            .playbin
+            .seek(speed, gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, gst::SeekType::Set, from, gst::SeekType::End, gst::ClockTime::ZERO)
+            .context("no se pudo saltar al principio de la repetición")?;
+        player.playbin.set_state(gst::State::Playing)?;
+        Ok(player)
+    }
+
+    /// Con `mixer`, el sonido entra en la mezcla; sin él, sólo la imagen.
+    fn open(path: &str, looping: bool, muted: bool, mixer: Option<&Mixer>) -> Result<Self> {
         gst::init().context("no se pudo iniciar GStreamer")?;
         let uri = gst::glib::filename_to_uri(path, None).map_err(|e| anyhow!("ruta no válida {path}: {e}"))?;
         let playbin = gst::ElementFactory::make("playbin").property("uri", uri.as_str()).build().context("playbin")?;
@@ -85,7 +111,10 @@ impl VideoPlayer {
                 .build(),
         );
         playbin.set_property("audio-sink", &bin);
-        mixer.add_input(&audio);
+        match mixer {
+            Some(mixer) => mixer.add_input(&audio),
+            None => playbin.set_property_from_str("flags", "video"),
+        }
 
         let player = Self {
             path: path.to_string(),
@@ -95,10 +124,9 @@ impl VideoPlayer {
             audio,
             looping: Arc::new(AtomicBool::new(looping)),
             stopped: Arc::default(),
+            ended: Arc::default(),
         };
         player.watch()?;
-        player.playbin.set_state(gst::State::Playing).with_context(|| format!("no se pudo abrir «{path}»"))?;
-        log::info!("Vídeo abierto: {path}");
         Ok(player)
     }
 
@@ -107,6 +135,7 @@ impl VideoPlayer {
         let bus = self.playbin.bus().context("bus")?;
         let playbin = self.playbin.downgrade();
         let (looping, stopped, path) = (self.looping.clone(), self.stopped.clone(), self.path.clone());
+        let done = self.ended.clone();
         std::thread::Builder::new().name("joelive-video".into()).spawn(move || {
             let mut ended = false;
             while !stopped.load(Ordering::Acquire) {
@@ -115,9 +144,13 @@ impl VideoPlayer {
                     &[gst::MessageType::Eos, gst::MessageType::Error],
                 );
                 match message.as_ref().map(|m| m.view()) {
-                    Some(gst::MessageView::Eos(_)) => ended = true,
+                    Some(gst::MessageView::Eos(_)) => {
+                        ended = true;
+                        done.store(!looping.load(Ordering::Relaxed), Ordering::Release);
+                    }
                     Some(gst::MessageView::Error(e)) => {
                         log::error!("Vídeo {path}: {} ({:?})", e.error(), e.debug());
+                        done.store(true, Ordering::Release);
                         return;
                     }
                     _ => {}
@@ -139,6 +172,10 @@ impl VideoPlayer {
     pub fn set_options(&self, looping: bool, muted: bool) {
         self.looping.store(looping, Ordering::Relaxed);
         self.audio.set_muted(muted);
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     pub fn latest(&self) -> Option<Frame> {

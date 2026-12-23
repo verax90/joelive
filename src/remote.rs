@@ -16,6 +16,8 @@ pub enum Command {
     /// El sonido N de la botonera (desde 1, en el orden de la botonera).
     Sound(usize),
     StopSounds,
+    /// Los últimos segundos, en la fuente «Repetición».
+    Replay,
 }
 
 impl Command {
@@ -23,6 +25,7 @@ impl Command {
         match self {
             Command::Sound(n) => format!("sound {n}"),
             Command::StopSounds => "stop-sounds".into(),
+            Command::Replay => "replay".into(),
         }
     }
 
@@ -31,15 +34,17 @@ impl Command {
         match (words.next()?, words.next(), words.next()) {
             ("sound", Some(n), None) => n.parse().ok().filter(|n| *n >= 1).map(Command::Sound),
             ("stop-sounds", None, None) => Some(Command::StopSounds),
+            ("replay", None, None) => Some(Command::Replay),
             _ => None,
         }
     }
 
     /// La orden de la línea de comandos, si la hay.
     pub fn from_args(args: &[String]) -> Option<Result<Self>> {
-        let at = args.iter().position(|a| a == "--sound" || a == "--stop-sounds")?;
+        let at = args.iter().position(|a| a == "--sound" || a == "--stop-sounds" || a == "--replay")?;
         Some(match args[at].as_str() {
             "--stop-sounds" => Ok(Command::StopSounds),
+            "--replay" => Ok(Command::Replay),
             _ => match args.get(at + 1).and_then(|n| n.parse::<usize>().ok()).filter(|n| *n >= 1) {
                 Some(n) => Ok(Command::Sound(n)),
                 None => Err(anyhow::anyhow!("uso: joelive --sound N (N desde 1)")),
@@ -124,6 +129,12 @@ pub mod gnome {
             format!("{quoted} --stop-sounds"),
             "<Control><Alt>0".into(),
         ));
+        all.push((
+            format!("{BASE}/joelive-replay/"),
+            "Joelive: repetición".into(),
+            format!("{quoted} --replay"),
+            "<Control><Alt>r".into(),
+        ));
         all
     }
 
@@ -196,7 +207,7 @@ mod tests {
 
     #[test]
     fn commands_round_trip_and_reject_garbage() {
-        for c in [Command::Sound(1), Command::Sound(12), Command::StopSounds] {
+        for c in [Command::Sound(1), Command::Sound(12), Command::StopSounds, Command::Replay] {
             assert_eq!(Command::parse(&c.line()), Some(c));
         }
         for bad in ["", "sound", "sound 0", "sound x", "sound 1 2", "rm -rf"] {
@@ -236,9 +247,10 @@ mod tests {
         // Volver a instalar no duplica.
         assert_eq!(gnome::merged_list("['/x/autoclick/', '/x/joelive-sound-1/']", &ours), "['/x/autoclick/', '/x/joelive-sound-1/']");
         let b = gnome::bindings("/home/a b/joelive");
-        assert_eq!(b.len(), 10);
+        assert_eq!(b.len(), 11);
         assert_eq!(b[2].2, "'/home/a b/joelive' --sound 3");
         assert_eq!(b[2].3, "<Control><Alt>3");
         assert_eq!(b[9].3, "<Control><Alt>0");
+        assert_eq!((b[10].2.as_str(), b[10].3.as_str()), ("'/home/a b/joelive' --replay", "<Control><Alt>r"));
     }
 }

@@ -5,7 +5,7 @@ use super::{AppIcon, dropdown, palette, parse_hex_color, pick_path};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
     CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, Source, SourceKind,
-    TwitchAlertStyle, Visualizer, VisualizerStyle, now_ms,
+    ReplaySource, TwitchAlertStyle, Visualizer, VisualizerStyle, now_ms,
 };
 use crate::engine::devices::{self, CameraModes, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
@@ -39,6 +39,7 @@ pub enum NewSource {
     Countdown,
     LowerThird,
     Visualizer,
+    Replay,
     ChatFeed,
     Chat,
     Browser,
@@ -74,6 +75,10 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::LowerThird => {
             let kind = SourceKind::LowerThird(crate::config::LowerThird::default());
             let id = m.add_source(tr("Rótulo", "Lower third").into(), kind, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Replay => {
+            let id = m.add_source(tr("Repetición", "Replay").into(), SourceKind::Replay(ReplaySource::default()), cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Visualizer => {
@@ -1307,6 +1312,58 @@ impl SourceEditor {
         rows
     }
 
+    fn update_replay(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut ReplaySource)) {
+        self.change(cx, |source| {
+            let SourceKind::Replay(replay) = &mut source.kind else { return false };
+            edit(replay);
+            true
+        });
+    }
+
+    fn replay_rows(&self, replay: &ReplaySource, cx: &mut Context<Self>) -> Vec<Div> {
+        let mut rows = Vec::new();
+        rows.push(row(
+                tr("Duración", "Length"),
+                TabBar::new("replay-secs")
+                    .segmented()
+                    .small()
+                    .selected_index(ReplaySource::SECS.iter().position(|v| *v == replay.secs).unwrap_or(1))
+                    .children(ReplaySource::SECS.map(|v| Tab::new().label(format!("{v} s"))))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        let value = ReplaySource::SECS[*ix];
+                        this.update_replay(cx, |r| r.secs = value);
+                    })),
+                cx,
+            ));
+            rows.push(row(
+                tr("Velocidad", "Speed"),
+                TabBar::new("replay-speed")
+                    .segmented()
+                    .small()
+                    .selected_index(ReplaySource::SPEEDS.iter().position(|v| *v == replay.speed).unwrap_or(1))
+                    .children(ReplaySource::SPEEDS.map(|v| Tab::new().label(format!("{v} %"))))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        let value = ReplaySource::SPEEDS[*ix];
+                        this.update_replay(cx, |r| r.speed = value);
+                    })),
+                cx,
+            ));
+        rows.push(row(
+            tr("Clip", "Clip"),
+            flag("replay-save", replay.save, cx, |this, on, _, cx| this.update_replay(cx, |r| r.save = on))
+                .label(tr("Guardarlo en la carpeta de grabaciones", "Save it to the recordings folder")),
+            cx,
+        ));
+        rows.push(hint(
+            tr(
+                "Sale al pulsar el botón de rebobinar, junto al de grabar (o Ctrl+Alt+R), mientras emites o grabas. Va sin sonido.",
+                "Shows when you press the rewind button next to the record one (or Ctrl+Alt+R), while streaming or recording. It has no sound.",
+            ),
+            cx,
+        ));
+        rows
+    }
+
     /// Cambia el bucle o el silencio de un vídeo (no reinicia la reproducción).
     fn update_video(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut bool, &mut bool)) {
         self.change(cx, |source| {
@@ -1851,6 +1908,10 @@ impl Render for SourceEditor {
             Some(SourceKind::TwitchAlerts(style)) => self.alert_rows(style, cx),
             _ => Vec::new(),
         };
+        let replay_rows = match kind {
+            Some(SourceKind::Replay(replay)) => self.replay_rows(replay, cx),
+            _ => Vec::new(),
+        };
         let visualizer = match kind {
             Some(SourceKind::Visualizer(v)) => Some(v.style),
             _ => None,
@@ -1909,6 +1970,7 @@ impl Render for SourceEditor {
             .children(chat_rows)
             .children(alert_rows)
             .children(style_row)
+            .children(replay_rows)
             .when_some(self.bars.as_ref(), |el, bars| {
                 let range = format!("{}–{}", Visualizer::BARS.start(), Visualizer::BARS.end());
                 el.child(row(tr("Barras", "Bars"), div().w(px(110.)).child(Input::new(bars).suffix(hint(range, app))), app))

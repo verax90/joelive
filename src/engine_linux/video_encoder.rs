@@ -12,6 +12,8 @@ use anyhow::{Context, Result, anyhow};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -120,6 +122,21 @@ impl VideoEncoder {
 
         let encoder = pipeline.by_name("enc").ok_or_else(|| anyhow!("falta el codificador"))?;
 
+        // `vah264enc` renumera los tiempos como si nunca faltara un fotograma: con
+        // el equipo apurado, el vídeo se adelantaría al sonido para siempre. Se
+        // apunta la hora de cada uno al entrar; salen en el mismo orden (sin B).
+        let times: Arc<Mutex<VecDeque<u64>>> = Arc::default();
+        let entering = times.clone();
+        encoder.static_pad("sink").ok_or_else(|| anyhow!("el codificador no tiene entrada"))?.add_probe(
+            gst::PadProbeType::BUFFER,
+            move |_, info| {
+                if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+                    entering.lock().push_back(pts.mseconds());
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+
         let frames_encoded = Arc::new(AtomicU64::new(0));
         let counter = frames_encoded.clone();
         let mut sent_config: Option<Vec<u8>> = None;
@@ -142,20 +159,12 @@ impl VideoEncoder {
                     let Some(buffer) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
                     let Ok(map) = buffer.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                    // Los codificadores de GStreamer adelantan el segmento 1000 horas para
-                    // que el DTS nunca sea negativo: el tiempo de ejecución lo deshace y
-                    // vuelve al reloj de la emisión (el mismo del audio).
-                    let segment = sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>().cloned());
-                    let running = |t: Option<gst::ClockTime>| match (&segment, t) {
-                        (Some(segment), Some(t)) => segment.to_running_time(t).or(Some(t)),
-                        (None, t) => t,
-                        (_, None) => None,
+                    let Some(ts_ms) = times.lock().pop_front() else {
+                        log::warn!("El codificador entregó un fotograma de más");
+                        return Ok(gst::FlowSuccess::Ok);
                     };
-                    let pts = running(buffer.pts()).map(|t| t.mseconds());
-                    let dts = running(buffer.dts()).map(|t| t.mseconds()).or(pts).unwrap_or(0);
-                    let cts = pts.map_or(0, |p| p as i64 - dts as i64) as i32;
                     let data = map.as_slice();
-                    let packet = flv::video_frame_track(data.len(), keyframe, dts as u32, cts, false, 0, |dst| {
+                    let packet = flv::video_frame_track(data.len(), keyframe, ts_ms as u32, 0, false, 0, |dst| {
                         dst.extend_from_slice(data);
                         true
                     });
@@ -261,5 +270,46 @@ fn watch_errors(pipeline: &gst::Pipeline) {
     });
     if let Err(e) = spawned {
         log::warn!("Sin vigilancia de errores del codificador: {e}");
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Si el equipo va justo faltan fotogramas: los que hay siguen saliendo a su
+    /// hora (si no, el vídeo se adelanta al sonido).
+    #[test]
+    fn frames_keep_their_time_when_some_are_missing() {
+        let packets: Arc<parking_lot::Mutex<Vec<(u32, i32)>>> = Arc::default();
+        let sink = packets.clone();
+        let config = VideoEncoderConfig { width: 640, height: 360, fps: 30, bitrate_kbps: 1500, keyframe_interval_sec: 1, variable: false };
+        let Ok(encoder) = VideoEncoder::start(
+            &config,
+            Box::new(move |pkt| {
+                if !pkt.header {
+                    let cts = i32::from_be_bytes([0, pkt.data[2], pkt.data[3], pkt.data[4]]) << 8 >> 8;
+                    sink.lock().push((pkt.ts_ms, cts));
+                }
+            }),
+        ) else {
+            return;
+        };
+        // 2 s a 30 fps, pero entre el 0,5 y el 1,5 sólo llega uno de cada tres.
+        let sent: Vec<u64> = (0..60u64).filter(|i| !(15..45).contains(i) || i % 3 == 0).map(|i| i * 1000 / 30).collect();
+        for ms in &sent {
+            encoder.push_bgra(Arc::new(vec![(*ms % 251) as u8; 640 * 360 * 4]), ms * 1_000_000, 33_333_333);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        encoder.stop();
+        let got = packets.lock().clone();
+        let shown: Vec<i64> = got.iter().map(|(dts, cts)| i64::from(*dts) + i64::from(*cts)).collect();
+        // Al arrancar puede descartarse alguno (nunca bloquea); el resto, a su hora.
+        assert!(shown.len() + 5 >= sent.len(), "{} de {}", shown.len(), sent.len());
+        assert!(shown.is_sorted_by(|a, b| a < b), "{shown:?}");
+        assert!(shown.iter().all(|t| sent.contains(&(*t as u64))), "{shown:?}\n{sent:?}");
+        assert_eq!(shown.last().map(|t| *t as u64), sent.last().copied());
     }
 }

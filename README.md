@@ -18,6 +18,8 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - **Camera background removal** without a green screen, on your own computer.
 - **Scenes** with cut, fade, fade to black or move transitions.
 - **Soundboard** with shortcuts that also work from other apps on GNOME.
+- **Music visualizer** that follows what's playing on the stream.
+- **Replays** of the last 5 to 30 seconds, at normal speed or in slow motion, and optionally saved as a clip.
 - **Recording** to MP4, with or without streaming, in its own quality (or the same as the stream).
 - **Dynamic bitrate**: lowers the video bitrate when the connection struggles and raises it back afterwards.
 - **Import from OBS**: scenes, sources and settings (`joelive --import-obs --dry-run` shows what it would do).
