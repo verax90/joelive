@@ -1936,7 +1936,7 @@ impl Render for Shell {
         }
         let main = &self.main;
         let top_style = StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none();
-        let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, window.viewport_size().height.into());
+        let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, content_size(window).height.into());
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -3059,6 +3059,32 @@ impl Dock {
     }
 }
 
+/// Lo que mide la ventana por dentro: en Linux, `viewport_size` cuenta también
+/// la sombra que dibuja la propia app cuando no está maximizada.
+pub fn content_size(window: &Window) -> Size<Pixels> {
+    let edges = gpui_kit::component::window_paddings(window);
+    let size = window.viewport_size();
+    Size { width: size.width - edges.left - edges.right, height: size.height - edges.top - edges.bottom }
+}
+
+/// Ancho máximo de cada columna para que quepan todas: en una ventana estrecha
+/// las fijas ceden lo que falta (sin bajar de su mínimo) y las demás no se
+/// salen por la derecha. `widths`: los anchos que tendrían.
+fn column_limits(widths: [f32; 6], available: f32) -> [f32; 6] {
+    let sum = |of: &dyn Fn(usize) -> f32, fixed: bool| (0..COLUMNS.len()).filter(|&ix| COLUMNS[ix].fixed == fixed).map(of).sum::<f32>();
+    let min = |ix: usize| COLUMNS[ix].min;
+    let width = |ix: usize| widths[ix].clamp(COLUMNS[ix].min, COLUMNS[ix].max);
+    let room = available - sum(&min, false);
+    let (wanted, least) = (sum(&width, true), sum(&min, true));
+    std::array::from_fn(|ix| {
+        if !COLUMNS[ix].fixed || wanted <= room {
+            return COLUMNS[ix].max;
+        }
+        let keep = ((room - least) / (wanted - least).max(1.)).clamp(0., 1.);
+        (min(ix) + (width(ix) - min(ix)) * keep).floor()
+    })
+}
+
 /// Divisor (entre columnas o sobre el panel inferior): una línea fina en
 /// reposo y una barra de acento al pasar por encima o arrastrar.
 fn divider_handle() -> ResizeHandleRenderer {
@@ -3087,12 +3113,12 @@ fn divider_handle() -> ResizeHandleRenderer {
     })
 }
 
-fn column(ix: usize, width: Option<f32>, content: Div) -> ResizablePanel {
+fn column(ix: usize, width: Option<f32>, max: f32, content: Div) -> ResizablePanel {
     let c = &COLUMNS[ix];
     resizable_panel()
         .px(px(COLUMN_GAP / 2.))
-        .size_range(px(c.min)..px(c.max))
-        .when_some(width, |panel, w| panel.size(px(w)))
+        .size_range(px(c.min)..px(max))
+        .when_some(width, |panel, w| panel.size(px(w.min(max))))
         .when(c.fixed, |panel| panel.fixed())
         .child(content.flex_1())
 }
@@ -3851,7 +3877,7 @@ impl Dock {
             Some((_, DestState::Failed(error))) => ("Error".into(), palette::live(), Some(error)),
             Some((_, DestState::Stopped)) => (tr("Detenido", "Stopped").into(), theme.muted_foreground, None),
             None if !dest.is_configured() => {
-                (tr("Falta la clave de emisión", "Stream key missing").into(), theme.muted_foreground, None)
+                (tr("Falta la clave", "Missing key").into(), theme.muted_foreground, None)
             }
             None if hevc_unsupported && dest.enabled => {
                 (tr("No admite HEVC: usa H.264", "No HEVC support: use H.264").into(), palette::warn(), None)
@@ -3994,7 +4020,7 @@ impl Dock {
                         move |menu, _, _| sound_menu(menu, &weak, id)
                     })
             });
-            v_flex().size_full().child(div().size_full().p_1().overflow_y_scrollbar().child(h_flex().flex_wrap().gap_1().children(buttons)))
+            v_flex().size_full().child(div().size_full().px_3().py_1().overflow_y_scrollbar().child(h_flex().flex_wrap().gap_1p5().children(buttons)))
         };
         panel("Botonera", "Soundboard", actions, body, cx)
     }
@@ -4416,8 +4442,16 @@ impl Render for Dock {
         let m = main.read(cx);
         let cx: &App = cx;
         // Sólo cuentan hasta que la columna tiene tamaño propio (primer frame).
-        let available = f32::from(window.viewport_size().width) - COLUMN_GAP;
+        let available = f32::from(content_size(window).width) - COLUMN_GAP;
         let widths = Self::initial_widths(&m.config.ui.dock_columns, available);
+        let sizes = self.columns.read(cx).sizes();
+        let limits = column_limits(
+            std::array::from_fn(|ix| match sizes.get(ix) {
+                Some(size) if sizes.len() == COLUMNS.len() => f32::from(*size),
+                _ => widths[ix].or(COLUMNS[ix].default).unwrap_or(COLUMNS[ix].min),
+            }),
+            available,
+        );
         v_flex().size_full().child(
             div()
                 .flex_1()
@@ -4433,7 +4467,7 @@ impl Render for Dock {
                         .with_handle_appearance(divider_handle())
                         .children(self.panels.iter().enumerate().map(|(ix, panel)| {
                             let view = AnyView::from(panel.clone()).cached(StyleRefinement::default().size_full());
-                            column(ix, widths[ix], v_flex().size_full().child(view))
+                            column(ix, widths[ix], limits[ix], v_flex().size_full().child(view))
                         })),
                 ),
         )

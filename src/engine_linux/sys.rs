@@ -10,8 +10,13 @@ pub struct PixelBuffer {
 }
 
 impl PixelBuffer {
-    pub fn new(width: usize, height: usize, bgra: Vec<u8>) -> Self {
-        Self { width, height, bgra: std::sync::Arc::new(bgra) }
+    pub fn new(width: usize, height: usize, bgra: std::sync::Arc<Vec<u8>>) -> Self {
+        Self { width, height, bgra }
+    }
+
+    /// ¿Es el mismo fotograma, no sólo uno igual?
+    pub fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.bgra, &other.bgra)
     }
 
     pub fn width(&self) -> usize {

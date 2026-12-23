@@ -16,7 +16,7 @@ use super::camera::CameraCapture;
 use super::capture::{Frame, ScreenCapture};
 use super::devices::AudioCapture;
 use super::compositor;
-use super::gpu_compositor::GpuCompositor;
+use super::gpu_compositor::{Composed, GpuCompositor, Want};
 use super::enhanced::EnhancedState;
 use super::flv::{self, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
@@ -315,6 +315,9 @@ struct AudioSessions {
 
 /// Sin preview pintado en este tiempo (ventana oculta) se deja de componer.
 const PREVIEW_IDLE: Duration = Duration::from_millis(1500);
+/// Con la imagen quieta, cada cuánto se avisa a la ventana: así repinta y se
+/// sabe que sigue a la vista. Bastante menos que `PREVIEW_IDLE`.
+const PREVIEW_BEAT: Duration = Duration::from_millis(500);
 
 struct Inner {
     mixer: Arc<Mixer>,
@@ -333,6 +336,8 @@ struct Inner {
     video: Mutex<VideoSettings>,
     preview: Mutex<Option<PixelBuffer>>,
     preview_tx: async_channel::Sender<()>,
+    /// A qué tamaño (píxeles de pantalla) lo pinta la ventana; sin él, entero.
+    preview_size: Mutex<Option<(u32, u32)>>,
     session: Mutex<Option<Session>>,
     stream_started: Mutex<Option<Instant>>,
     record_started: Mutex<Option<Instant>>,
@@ -379,6 +384,7 @@ impl Engine {
             video: Mutex::new(config.video.clone()),
             preview: Mutex::default(),
             preview_tx: tx,
+            preview_size: Mutex::default(),
             session: Mutex::default(),
             stream_started: Mutex::default(),
             record_started: Mutex::default(),
@@ -740,7 +746,11 @@ impl Engine {
         self.inner.preview.lock().clone()
     }
 
-    pub fn set_preview_size(&self, _canvas: Canvas, _width: u32, _height: u32) {}
+    pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
+        if canvas == Canvas::Main {
+            *self.inner.preview_size.lock() = Some((width.max(64), height.max(64)));
+        }
+    }
 
     pub fn preview_seen(&self) {
         self.inner.preview_seen_ns.store(super::sys::now_ns().max(1), Ordering::Relaxed);
@@ -918,6 +928,8 @@ impl Engine {
             let mut gpu_errors = 0u32;
             let mut was_moving = false;
             let mut rendered = 0u32;
+            let mut frame_count = 0u64;
+            let mut last_beat = Instant::now();
             let mut window = Instant::now();
             loop {
                 let Some(inner) = weak.upgrade() else { return };
@@ -932,7 +944,11 @@ impl Engine {
                     continue;
                 }
                 let video = inner.video.lock().clone();
-                let fps = video.fps.max(1);
+                // En modo ahorro el preview va a 30 fps como mucho.
+                let eco = video.eco_preview && video.fps > 30;
+                let fps = if eco && session.is_none() { 30 } else { video.fps.max(1) };
+                frame_count += 1;
+                let skip_preview = eco && session.is_some() && frame_count % 2 == 1;
                 let (_, _, next) = super::sys::video_ticks(Instant::now(), fps);
                 let scene = inner.scene.lock().clone();
                 let frames = Frames {
@@ -982,16 +998,22 @@ impl Engine {
                 }
                 was_moving = transition.is_some();
                 let from = transition.as_ref().map(|(from, t, kind)| (&**from, *t, *kind));
-                let composed =
-                    gpu.as_mut().map(|g| g.compose(&scene, from, Canvas::Main, video.width, video.height, &frames));
-                let frame = match composed {
-                    Some(Ok(frame)) => {
+                let canvas = (video.width, video.height);
+                let never_seen = inner.preview_seen_ns.load(Ordering::Relaxed) == 0;
+                let want = Want {
+                    full: session.is_some(),
+                    preview: (!skip_preview && (never_seen || inner.preview_visible()))
+                        .then(|| inner.preview_size.lock().unwrap_or(canvas)),
+                };
+                let composed = gpu.as_mut().map(|g| g.compose(&scene, from, Canvas::Main, canvas, &frames, want));
+                let composed = match composed {
+                    Some(Ok(composed)) => {
                         gpu_errors = 0;
                         if let Some(g) = gpu.as_ref() {
                             *inner.chat_rect.lock() = g.chat_rect;
                             inner.native_sizes.lock().extend(g.native_sizes.iter().map(|(k, v)| (*k, *v)));
                         }
-                        frame
+                        composed
                     }
                     other => {
                         if let Some(Err(e)) = other {
@@ -1005,16 +1027,24 @@ impl Engine {
                                 *inner.renderer.lock() = Renderer::Failed;
                             }
                         }
-                        compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen)
+                        let full = Arc::new(compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen));
+                        let preview = PixelBuffer::new(video.width as usize, video.height as usize, full.clone());
+                        Composed { full: Some(full), preview: Some(preview) }
                     }
                 };
 
-                if let Some((encoder, started)) = session {
+                if let (Some((encoder, started)), Some(full)) = (session, composed.full) {
                     let pts = started.elapsed().as_nanos() as u64;
-                    encoder.push_bgra(frame.clone(), pts, 1_000_000_000 / u64::from(fps));
+                    encoder.push_bgra(full, pts, 1_000_000_000 / u64::from(fps));
                 }
-                *inner.preview.lock() = Some(PixelBuffer::new(video.width as usize, video.height as usize, frame));
-                let _ = inner.preview_tx.try_send(());
+                let fresh = composed.preview.is_some_and(|new| {
+                    let old = inner.preview.lock().replace(new.clone());
+                    !old.is_some_and(|old| old.same(&new))
+                });
+                if fresh || last_beat.elapsed() >= PREVIEW_BEAT {
+                    last_beat = Instant::now();
+                    let _ = inner.preview_tx.try_send(());
+                }
                 rendered += 1;
                 let elapsed = window.elapsed();
                 if elapsed >= Duration::from_secs(1) {

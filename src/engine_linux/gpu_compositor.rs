@@ -14,6 +14,7 @@
 
 use super::capture::Frame;
 use super::core::Frames;
+use super::sys::PixelBuffer;
 use crate::config::{Canvas, Scene, SourceKind, TransitionKind, contain};
 use anyhow::{Context, Result, anyhow};
 use std::sync::Arc;
@@ -65,6 +66,8 @@ struct Tex {
     bind: wgpu::BindGroup,
     width: u32,
     height: u32,
+    /// El fotograma que tiene dentro, para no volver a subir el mismo.
+    frame: Option<Arc<Vec<u8>>>,
 }
 
 /// Qué textura usa cada rectángulo (se resuelve después de preparar todas).
@@ -80,6 +83,8 @@ enum TexKey {
     Text(String, u32, u32),
     /// La escena entrante de un fundido cruzado, pintada aparte.
     Incoming,
+    /// El lienzo ya pintado, para reducirlo al tamaño del preview.
+    Canvas,
     /// Tarjeta de cuenta atrás: texto y estilo.
     Card(String, String),
     /// Tarjeta del chat: mensaje, si ya tiene avatar, emojis con imagen, ancho y tamaño.
@@ -113,11 +118,104 @@ struct Target {
     view: wgpu::TextureView,
     /// Lienzo aparte para la escena entrante de un fundido cruzado.
     incoming: wgpu::TextureView,
+    readback: Readback,
+}
+
+/// Una textura y el búfer por el que la CPU la lee.
+struct Readback {
     texture: wgpu::Texture,
-    readback: wgpu::Buffer,
+    buffer: wgpu::Buffer,
     width: u32,
     height: u32,
     padded_row: u32,
+}
+
+impl Readback {
+    fn new(device: &wgpu::Device, texture: wgpu::Texture) -> Self {
+        let (width, height) = (texture.width(), texture.height());
+        let padded_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("joelive-readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self { texture, buffer, width, height, padded_row }
+    }
+
+    fn copy(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Pide el búfer; llega cuando la GPU termina.
+    fn map(&self) -> std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        rx
+    }
+
+    fn read(&self, mapped: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>) -> Result<Vec<u8>> {
+        mapped
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|e| anyhow!("sin respuesta de la GPU: {e}"))?
+            .map_err(|e| anyhow!("no se pudo leer el lienzo: {e}"))?;
+        let row = (self.width * 4) as usize;
+        let mut out = vec![0u8; row * self.height as usize];
+        {
+            let mapped = self.buffer.slice(..).get_mapped_range().map_err(|e| anyhow!("no se pudo leer el lienzo: {e:?}"))?;
+            for (y, dst) in out.chunks_exact_mut(row).enumerate() {
+                let at = y * self.padded_row as usize;
+                platform::mem::copy_from_gpu(&mapped[at..at + row], dst);
+            }
+        }
+        self.buffer.unmap();
+        Ok(out)
+    }
+}
+
+/// Qué se quiere leer del lienzo. Leerlo cuesta más que pintarlo.
+#[derive(Clone, Copy)]
+pub struct Want {
+    /// Entero, para codificarlo.
+    pub full: bool,
+    /// Reducido a este tamaño, para la ventana.
+    pub preview: Option<(u32, u32)>,
+}
+
+/// Lo leído. Si nada ha cambiado, son los mismos búferes de la vez anterior.
+#[derive(Clone, Default)]
+pub struct Composed {
+    pub full: Option<Arc<Vec<u8>>>,
+    pub preview: Option<PixelBuffer>,
+}
+
+/// De qué salió el último lienzo: si coincide, no hace falta pintarlo.
+#[derive(PartialEq)]
+struct Signature {
+    size: (u32, u32),
+    /// Cuántas veces se había escrito en una textura.
+    writes: u64,
+    quads: Vec<u8>,
+    keys: Vec<TexKey>,
+    split: usize,
 }
 
 pub struct GpuCompositor {
@@ -130,6 +228,11 @@ pub struct GpuCompositor {
     uniform_stride: u64,
     uniforms: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     target: Option<Target>,
+    /// El lienzo reducido al tamaño del preview.
+    small: Option<(wgpu::TextureView, Readback)>,
+    writes: std::cell::Cell<u64>,
+    last: Option<Signature>,
+    last_read: Composed,
     textures: HashMap<TexKey, Option<Tex>>,
     /// Tarjetas de cuenta atrás guardadas, de la más antigua a la más nueva.
     cards: std::collections::VecDeque<TexKey>,
@@ -287,6 +390,10 @@ impl GpuCompositor {
             uniform_stride,
             uniforms: None,
             target: None,
+            small: None,
+            writes: Default::default(),
+            last: None,
+            last_read: Composed::default(),
             textures: HashMap::new(),
             cards: Default::default(),
             chat_rect: None,
@@ -328,10 +435,11 @@ impl GpuCompositor {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        Tex { texture, bind, width, height }
+        Tex { texture, bind, width, height, frame: None }
     }
 
     fn write(&self, tex: &Tex, data: &[u8]) {
+        self.writes.set(self.writes.get() + 1);
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex.texture,
@@ -346,20 +454,13 @@ impl GpuCompositor {
     }
 
     fn ensure_target(&mut self, width: u32, height: u32) {
-        if self.target.as_ref().is_some_and(|t| (t.width, t.height) == (width, height)) {
+        if self.target.as_ref().is_some_and(|t| (t.readback.width, t.readback.height) == (width, height)) {
             return;
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("joelive-canvas"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = self.canvas_texture(width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let canvas_tex = self.wrap(texture.clone(), width, height);
+        self.textures.insert(TexKey::Canvas, Some(canvas_tex));
         let incoming = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("joelive-incoming"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -373,14 +474,30 @@ impl GpuCompositor {
         let incoming_view = incoming.create_view(&wgpu::TextureViewDescriptor::default());
         let incoming_tex = self.wrap(incoming, width, height);
         self.textures.insert(TexKey::Incoming, Some(incoming_tex));
-        let padded_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("joelive-readback"),
-            size: u64::from(padded_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        self.target = Some(Target { view, incoming: incoming_view, texture, readback, width, height, padded_row });
+        self.target = Some(Target { view, incoming: incoming_view, readback: Readback::new(&self.device, texture) });
+        self.last = None;
+    }
+
+    fn canvas_texture(&self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("joelive-canvas"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    }
+
+    fn ensure_small(&mut self, (width, height): (u32, u32)) {
+        if self.small.as_ref().is_some_and(|(_, r)| (r.width, r.height) == (width, height)) {
+            return;
+        }
+        let texture = self.canvas_texture(width, height);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.small = Some((view, Readback::new(&self.device, texture)));
     }
 
     /// Búfer de uniformes con sitio para `count` rectángulos.
@@ -413,13 +530,18 @@ impl GpuCompositor {
     /// Sube el último fotograma de una captura (reutiliza la textura si no cambia de tamaño).
     fn update_frame(&mut self, key: TexKey, frame: &Frame) {
         let (w, h) = (frame.width as u32, frame.height as u32);
-        match self.textures.get(&key) {
-            Some(Some(tex)) if (tex.width, tex.height) == (w, h) => self.write(tex, &frame.bgra),
-            _ => {
-                let tex = self.upload(w, h, wgpu::TextureFormat::Bgra8Unorm, &frame.bgra);
-                self.textures.insert(key, Some(tex));
+        let same_size = |t: &Tex| (t.width, t.height) == (w, h);
+        let mut tex = match self.textures.remove(&key) {
+            Some(Some(tex)) if same_size(&tex) => {
+                if !tex.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame.bgra)) {
+                    self.write(&tex, &frame.bgra);
+                }
+                tex
             }
-        }
+            _ => self.upload(w, h, wgpu::TextureFormat::Bgra8Unorm, &frame.bgra),
+        };
+        tex.frame = Some(frame.bgra.clone());
+        self.textures.insert(key, Some(tex));
     }
 
     fn ensure_image(&mut self, path: &str) {
@@ -666,8 +788,8 @@ impl GpuCompositor {
     /// Durante una transición mezcla la escena saliente: fundido cruzado (la
     /// entrante se pinta aparte y se funde encima) o a negro y desde negro.
     pub fn compose(
-        &mut self, scene: &Scene, transition: Transition<'_>, canvas: Canvas, width: u32, height: u32, frames: &Frames,
-    ) -> Result<Vec<u8>> {
+        &mut self, scene: &Scene, transition: Transition<'_>, canvas: Canvas, (width, height): (u32, u32), frames: &Frames, want: Want,
+    ) -> Result<Composed> {
         let t0 = std::time::Instant::now();
         self.chat_rect = None;
         self.ensure_target(width, height);
@@ -710,17 +832,40 @@ impl GpuCompositor {
         let crossfade = !incoming.is_empty() || matches!(transition, Some((_, _, TransitionKind::Fade | TransitionKind::Cut)));
         let split = incoming.len();
         let quads: Vec<(Quad, TexKey)> = incoming.into_iter().chain(quads).collect();
-        self.ensure_uniforms(quads.len() as u64);
-        let (uniform_buffer, uniform_bind, _) = self.uniforms.as_ref().expect("uniformes creados");
-        let mut bytes = vec![0u8; (self.uniform_stride * quads.len() as u64) as usize];
-        for (i, (quad, _)) in quads.iter().enumerate() {
+        // El último rectángulo no es de la escena: lleva el lienzo al preview.
+        let to_preview = Quad { dst: full, uv: whole, color: [1.0; 4] };
+        let mut bytes = vec![0u8; (self.uniform_stride * (quads.len() as u64 + 1)) as usize];
+        for (i, quad) in quads.iter().map(|(quad, _)| quad).chain([&to_preview]).enumerate() {
             let at = i * self.uniform_stride as usize;
             let data = quad.bytes();
             bytes[at..at + data.len()].copy_from_slice(&data);
         }
-        if !bytes.is_empty() {
-            self.queue.write_buffer(uniform_buffer, 0, &bytes);
+        // Más grande que el lienzo no aporta nada.
+        let preview = want.preview.map(|(w, h)| (w.clamp(1, width), h.clamp(1, height)));
+        let small = preview.filter(|size| *size != (width, height));
+        let want_full = want.full || (preview.is_some() && small.is_none());
+        let signature = Signature {
+            size: (width, height),
+            writes: self.writes.get(),
+            quads: bytes,
+            keys: quads.iter().map(|(_, key)| key.clone()).collect(),
+            split,
+        };
+        if self.last.as_ref() != Some(&signature) {
+            self.last_read = Composed::default();
         }
+        let have_preview = |size| self.last_read.preview.as_ref().is_some_and(|p| (p.width() as u32, p.height() as u32) == size);
+        if (!want_full || self.last_read.full.is_some()) && preview.is_none_or(have_preview) && self.last.as_ref() == Some(&signature) {
+            return Ok(self.last_read.clone());
+        }
+        // Si algo falla a medias, el siguiente se pinta entero.
+        self.last = None;
+        if let Some(size) = small {
+            self.ensure_small(size);
+        }
+        self.ensure_uniforms(quads.len() as u64 + 1);
+        let (uniform_buffer, uniform_bind, _) = self.uniforms.as_ref().expect("uniformes creados");
+        self.queue.write_buffer(uniform_buffer, 0, &signature.quads);
         let target = self.target.as_ref().expect("lienzo creado");
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("joelive-frame") });
         let passes: &[(&wgpu::TextureView, std::ops::Range<usize>)] = if crossfade {
@@ -729,19 +874,7 @@ impl GpuCompositor {
             &[(&target.view, 0..quads.len())]
         };
         for (view, range) in passes {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("joelive-canvas"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let mut pass = begin_pass(&mut encoder, view);
             pass.set_pipeline(&self.pipeline);
             for i in range.clone() {
                 let Some(Some(tex)) = self.textures.get(&quads[i].1) else { continue };
@@ -750,55 +883,72 @@ impl GpuCompositor {
                 pass.draw(0..6, 0..1);
             }
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &target.readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(target.padded_row),
-                    rows_per_image: Some(target.height),
-                },
-            },
-            wgpu::Extent3d { width: target.width, height: target.height, depth_or_array_layers: 1 },
-        );
+        if want_full {
+            target.readback.copy(&mut encoder);
+        }
+        let small = small.and(self.small.as_ref());
+        if let (Some((view, readback)), Some(Some(tex))) = (small, self.textures.get(&TexKey::Canvas)) {
+            let mut pass = begin_pass(&mut encoder, view);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, uniform_bind, &[(quads.len() as u64 * self.uniform_stride) as u32]);
+            pass.set_bind_group(1, &tex.bind, &[]);
+            pass.draw(0..6, 0..1);
+            drop(pass);
+            readback.copy(&mut encoder);
+        }
         let submission = self.queue.submit(std::iter::once(encoder.finish()));
         let t1 = std::time::Instant::now();
-        let slice = target.readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
+        let full_ready = want_full.then(|| target.readback.map());
+        let small_ready = small.map(|(_, readback)| (readback, readback.map()));
         self.device
             .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_secs(2)) })
             .map_err(|e| anyhow!("la GPU no terminó el fotograma: {e}"))?;
-        rx.recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|e| anyhow!("sin respuesta de la GPU: {e}"))?
-            .map_err(|e| anyhow!("no se pudo leer el lienzo: {e}"))?;
         let t2 = std::time::Instant::now();
-        let row = (target.width * 4) as usize;
-        let mut out = vec![0u8; row * target.height as usize];
-        {
-            let mapped = slice.get_mapped_range().map_err(|e| anyhow!("no se pudo leer el lienzo: {e:?}"))?;
-            for (y, dst) in out.chunks_exact_mut(row).enumerate() {
-                let at = y * target.padded_row as usize;
-                platform::mem::copy_from_gpu(&mapped[at..at + row], dst);
-            }
+        let mut out = Composed::default();
+        if let Some(ready) = full_ready {
+            out.full = Some(Arc::new(target.readback.read(&ready)?));
         }
-        target.readback.unmap();
+        out.preview = match small_ready {
+            Some((readback, ready)) => {
+                Some(PixelBuffer::new(readback.width as usize, readback.height as usize, Arc::new(readback.read(&ready)?)))
+            }
+            None => out.full.clone().filter(|_| preview.is_some()).map(|full| PixelBuffer::new(width as usize, height as usize, full)),
+        };
         if let Some(t) = self.timings.as_mut() {
             t.prepare += t1 - t0;
             t.gpu_wait += t2 - t1;
             t.copy_out += t2.elapsed();
             t.report();
         }
+        self.last = Some(signature);
+        self.last_read = out.clone();
         Ok(out)
     }
+
+    /// El lienzo entero, para las pruebas.
+    #[cfg(test)]
+    fn pixels(
+        &mut self, scene: &Scene, transition: Transition<'_>, canvas: Canvas, width: u32, height: u32, frames: &Frames,
+    ) -> Result<Vec<u8>> {
+        let out = self.compose(scene, transition, canvas, (width, height), frames, Want { full: true, preview: None })?;
+        Ok(out.full.expect("lienzo pedido").to_vec())
+    }
+}
+
+fn begin_pass<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("joelive-canvas"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
 }
 
 /// Rectángulo del lienzo (píxeles) en coordenadas de recorte de la GPU.
@@ -1028,7 +1178,7 @@ mod tests {
         (timer.x, timer.y, timer.w, timer.h) = (w as f32 - cw * 0.5 - 10.0, h as f32 - chh * 0.5 - 10.0, cw * 0.5, chh * 0.5);
         scene.sources.push(timer);
 
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &Frames::default()).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &Frames::default()).unwrap();
         let px = |x: u32, y: u32| {
             let at = ((y * w + x) * 4) as usize;
             [out[at], out[at + 1], out[at + 2]] // B, G, R
@@ -1072,7 +1222,7 @@ mod tests {
         to.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0xFF0000 }, (w, h)));
         to.sources.push(Source::new("encima", SourceKind::Color { rgb: 0xFF0000 }, (w, h)));
         let px = |out: &[u8]| [out[2], out[1], out[0]]; // R, G, B del primer píxel
-        let at = |gpu: &mut GpuCompositor, t: f32, kind| px(&gpu.compose(&to, Some((&from, t, kind)), Canvas::Main, w, h, &Frames::default()).unwrap());
+        let at = |gpu: &mut GpuCompositor, t: f32, kind| px(&gpu.pixels(&to, Some((&from, t, kind)), Canvas::Main, w, h, &Frames::default()).unwrap());
 
         let mid = at(&mut gpu, 0.5, TransitionKind::Fade);
         assert!(mid[0].abs_diff(128) <= 3 && mid[2].abs_diff(127) <= 3 && mid[1] == 0, "mitad del fundido: {mid:?}");
@@ -1083,7 +1233,7 @@ mod tests {
         assert_eq!(at(&mut gpu, 0.5, TransitionKind::FadeToBlack), [0, 0, 0], "en negro a mitad");
         let late = at(&mut gpu, 0.75, TransitionKind::FadeToBlack);
         assert!(late[2] == 0 && late[0].abs_diff(128) <= 3, "desde negro, a medias: {late:?}");
-        assert_eq!(px(&gpu.compose(&to, None, Canvas::Main, w, h, &Frames::default()).unwrap()), [255, 0, 0], "sin transición, la entrante");
+        assert_eq!(px(&gpu.pixels(&to, None, Canvas::Main, w, h, &Frames::default()).unwrap()), [255, 0, 0], "sin transición, la entrante");
     }
 
     /// Mensaje del chat: tarjeta abajo a la izquierda de su rectángulo, con
@@ -1122,7 +1272,7 @@ mod tests {
             }),
             ..Frames::default()
         };
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
         if let Some(png) = std::env::var_os("JOELIVE_TEST_PNG") {
             let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
@@ -1169,7 +1319,7 @@ mod tests {
             current: true,
         };
         let frames = Frames { alert: Some(shown(alert.clone())), ..Frames::default() };
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
         if let Some(png) = std::env::var_os("JOELIVE_TEST_PNG") {
             let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
@@ -1184,10 +1334,10 @@ mod tests {
         // Si el estilo no muestra suscripciones, no sale (salvo que sea de prueba).
         let SourceKind::TwitchAlerts(style) = &mut scene.sources[1].kind else { unreachable!() };
         style.subscriptions = false;
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
         assert_eq!(px(&out, w / 2, h / 2), green, "oculta por el filtro");
         let test = Frames { alert: Some(shown(crate::config::TwitchAlert { test: true, ..alert })), ..Frames::default() };
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &test).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &test).unwrap();
         assert_ne!(px(&out, w / 2, h / 2), green, "la de prueba se ve siempre");
     }
 
@@ -1212,7 +1362,7 @@ mod tests {
         let green = [0x2E, 0x7D, 0x32];
         let changed = |out: &[u8], x0: u32| (x0..x0 + 300).flat_map(|x| (40..680).map(move |y| (x, y))).filter(|&(x, y)| px(out, x, y) != green).count();
         let empty = Frames::default();
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &empty).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &empty).unwrap();
         if let Some(png) = std::env::var_os("JOELIVE_TEST_FEED_PNG") {
             let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
@@ -1222,7 +1372,7 @@ mod tests {
         }
         // En directo, los de ejemplo no salen (el panel del estilo 1 sí).
         let live = Frames { live: true, ..Frames::default() };
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &live).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &live).unwrap();
         assert_eq!(changed(&out, 20), 0, "sin ejemplos en directo");
         // Un mensaje de verdad aparece; uno nuevo entra deslizándose desde abajo.
         let msg = |key: u64, text: &str| ChatMessage {
@@ -1231,11 +1381,11 @@ mod tests {
         };
         std::thread::sleep(FEED_STEP);
         let one = Frames { live: true, messages: Arc::new(vec![msg(1, "hola")]), ..Frames::default() };
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &one).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &one).unwrap();
         assert!(changed(&out, 20) > 500, "el mensaje se ve");
         std::thread::sleep(FEED_STEP);
         let two = Frames { live: true, messages: Arc::new(vec![msg(1, "hola"), msg(2, "¿qué tal?")]), ..Frames::default() };
-        gpu.compose(&scene, None, Canvas::Main, w, h, &two).unwrap();
+        gpu.pixels(&scene, None, Canvas::Main, w, h, &two).unwrap();
         let feed = &gpu.feeds[&100];
         assert!(feed.entering > 0.0 && feed.entrance() < 1.0, "el nuevo está entrando");
         assert_eq!(feed.keys, vec![2, 1]);
@@ -1252,7 +1402,7 @@ mod tests {
         let green = [0x2E, 0x7D, 0x32];
         // Lo más a la izquierda y a la derecha que se pinta en la fila del medio del rótulo.
         let span = |gpu: &mut GpuCompositor, scene: &Scene| -> Option<(u32, u32)> {
-            let out = gpu.compose(scene, None, Canvas::Main, w, h, &Frames::default()).unwrap();
+            let out = gpu.pixels(scene, None, Canvas::Main, w, h, &Frames::default()).unwrap();
             if let Some(png) = std::env::var_os("JOELIVE_TEST_THIRD_PNG") {
                 let rgba: Vec<u8> = out.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
                 image::RgbaImage::from_raw(w, h, rgba).unwrap().save(png).unwrap();
@@ -1294,10 +1444,10 @@ mod tests {
         };
         let (from, to) = (scene(0.0), scene(540.0));
         let red_at = |out: &[u8], x: u32| out[((180 * w + x) * 4 + 2) as usize] > 200;
-        let mid = gpu.compose(&to, Some((&from, 0.5, TransitionKind::Move)), Canvas::Main, w, h, &Frames::default()).unwrap();
+        let mid = gpu.pixels(&to, Some((&from, 0.5, TransitionKind::Move)), Canvas::Main, w, h, &Frames::default()).unwrap();
         assert!(red_at(&mid, 320), "a mitad, en el centro");
         assert!(!red_at(&mid, 50) && !red_at(&mid, 590), "ni en el principio ni en el final");
-        let start = gpu.compose(&to, Some((&from, 0.0, TransitionKind::Move)), Canvas::Main, w, h, &Frames::default()).unwrap();
+        let start = gpu.pixels(&to, Some((&from, 0.0, TransitionKind::Move)), Canvas::Main, w, h, &Frames::default()).unwrap();
         assert!(red_at(&start, 50) && !red_at(&start, 590), "empieza donde estaba");
     }
 
@@ -1324,10 +1474,52 @@ mod tests {
             let at = ((18 * w + 32) * 4) as usize;
             out[at + 1] > 200 && out[at + 2] < 50
         };
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
         assert!(!green_at_center(&out), "sin el efecto, la cámara tapa el fondo");
         scene.sources[1].effects.remove_background = true;
-        let out = gpu.compose(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
         assert!(green_at_center(&out), "con el efecto, se ve lo de debajo");
+    }
+
+    /// Sin cambios no se vuelve a leer nada, y el preview sale a su tamaño.
+    #[test]
+    fn reuses_the_canvas_until_something_changes() {
+        let Ok(mut gpu) = GpuCompositor::new() else {
+            eprintln!("sin GPU: prueba omitida");
+            return;
+        };
+        let size = (640, 360);
+        let mut scene = Scene::new("test");
+        scene.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x204080 }, size));
+        scene.sources.push(Source::new("vídeo", SourceKind::Video { path: "x".into(), looping: true, muted: true }, size));
+        let id = scene.sources[1].id;
+        let frame = |b: u8| Frame { width: 2, height: 2, bgra: Arc::new([b, 0, 0, 255].repeat(4)) };
+        let mut frames = Frames::default();
+        frames.videos.insert(id, frame(200));
+        let small = Want { full: false, preview: Some((320, 180)) };
+        let mut read = |scene: &Scene, frames: &Frames, want| gpu.compose(scene, None, Canvas::Main, size, frames, want).unwrap();
+
+        let first = read(&scene, &frames, small);
+        assert!(first.full.is_none(), "sin emitir no se lee entero");
+        let preview = first.preview.unwrap();
+        assert_eq!((preview.width(), preview.height()), (320, 180));
+        // El vídeo es cuadrado: se mira en el centro.
+        let center = |p: &PixelBuffer| p.bgra()[(90 * 320 + 160) * 4..][..4].to_vec();
+        assert_eq!(center(&preview), [200, 0, 0, 255]);
+        assert!(read(&scene, &frames, small).preview.unwrap().same(&preview), "nada ha cambiado");
+
+        // Al empezar a emitir se pide entero, aunque la escena siga igual.
+        let both = read(&scene, &frames, Want { full: true, ..small });
+        let full = both.full.unwrap();
+        assert_eq!(full.len(), 640 * 360 * 4);
+        assert!(Arc::ptr_eq(&read(&scene, &frames, Want { full: true, preview: None }).full.unwrap(), &full));
+
+        // Otro fotograma, u otra posición, sí se pintan.
+        frames.videos.insert(id, frame(100));
+        let next = read(&scene, &frames, small).preview.unwrap();
+        assert_eq!(center(&next), [100, 0, 0, 255]);
+        scene.sources[1].visible = false;
+        let next = read(&scene, &frames, small).preview.unwrap();
+        assert_eq!(center(&next), [0x80, 0x40, 0x20, 255]);
     }
 }

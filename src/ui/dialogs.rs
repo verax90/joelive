@@ -1976,7 +1976,9 @@ impl Render for SourceEditor {
 pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Context<MainView>) {
     let main = cx.entity().downgrade();
     let Some(source) = m.source(id) else { return };
-    let title = format!("{} · {}", source.kind.type_label(), source.name);
+    // Sin repetirse cuando la fuente se llama como su tipo.
+    let kind = source.kind.type_label();
+    let title = if source.name == kind { source.name.clone() } else { format!("{kind} · {}", source.name) };
     let entity = cx.new(|cx| SourceEditor::new(m, id, source, main, window, cx));
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.
     let body = cx.new(|_| super::measured::Measured::new(entity));

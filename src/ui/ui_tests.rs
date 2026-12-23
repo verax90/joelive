@@ -620,6 +620,32 @@ fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// En la ventana más pequeña caben las seis columnas con su margen, también con
+/// las fijas ensanchadas a mano.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn dock_fits_the_smallest_window(cx: &mut TestAppContext) {
+    for saved in [vec![], vec![420., 200., 240., 180., 200., 360.]] {
+        let mut config = test_config();
+        config.ui.dock_columns = saved.clone();
+        // Se abre a su tamaño de siempre y luego se encoge.
+        let (handle, shell) = test_support::open_shell(cx, config, Some(gpui_kit::size(gpui_kit::px(1320.), gpui_kit::px(860.))));
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        gpui_kit::VisualTestContext::from_window(handle, cx).simulate_resize(gpui_kit::size(gpui_kit::px(1120.), gpui_kit::px(640.)));
+        for _ in 0..3 {
+            cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        }
+        let main = shell.read_with(cx, |shell, _| shell.main().clone());
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
+        assert_eq!(window_width, 1120.);
+        let controls = cx.debug_bounds("panel-Controles").unwrap();
+        let margin = window_width - f32::from(controls.right());
+        assert!((7.0..=9.5).contains(&margin), "margen derecho de {margin} px con {saved:?}");
+        main.update(&mut cx, |m, _| m.engine.shutdown());
+    }
+}
+
 /// El indicador de GPU abre su panel; los avisos se pintan y sus botones
 /// arreglan lo que dicen.
 #[gpui_kit::test]

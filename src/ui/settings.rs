@@ -76,7 +76,7 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
     window.open_dialog(cx, move |dialog, window, _| {
         // Alto fijo (lo que no cabe se desplaza): al cambiar de sección el diálogo no salta.
-        let height = (window.viewport_size().height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
+        let height = (super::main_view::content_size(window).height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
         dialog.w(px(DIALOG_WIDTH)).p_0().child(
             h_flex()
                 .h(height)
@@ -90,6 +90,9 @@ const SECTIONS: usize = 6;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
 const NAV_WIDTH: f32 = 208.;
+/// El motor de Linux no tiene todavía todo lo del de macOS: lo que no hace
+/// nada no se enseña.
+const LINUX: bool = cfg!(target_os = "linux");
 
 /// Secciones de Ajustes, en el idioma actual y en el orden de la barra lateral
 /// (`open_tab` recibe su índice).
@@ -115,7 +118,9 @@ fn section_lead(ix: usize) -> &'static str {
             tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas.")
         },
         3 => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
+        4 if LINUX => tr("Dónde se guardan las grabaciones.", "Where recordings go."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
+        _ if LINUX => tr("Idioma y tamaño de la interfaz.", "Language and interface size."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
     }
 }
@@ -853,7 +858,7 @@ impl SettingsView {
                         h_flex()
                             .gap_2()
                             .child(div().min_w_0().text_sm().font_medium().truncate().child(title))
-                            .child(canvas_chip(dest.canvas, cx)),
+                            .child(canvas_chip(if LINUX { m.config.dest_canvas(dest) } else { dest.canvas }, cx)),
                     )
                     .when_some(account, |el, name| {
                         el.child(div().text_xs().text_color(muted).truncate().child(trf!("Conectado como {name}", "Connected as {name}")))
@@ -1049,10 +1054,18 @@ impl SettingsView {
                         ),
                         cx,
                     ),
-                ],
+                ]
+                .into_iter()
+                .enumerate()
+                // En Linux codifica la gráfica (o x264, si no puede), siempre en
+                // CBR y perfil High: sólo se eligen el bitrate y los keyframes.
+                .filter(|(ix, _)| !LINUX || matches!(ix, 2 | 4))
+                .map(|(_, row)| row),
                 cx,
             ))
-            .child(group(
+            // En Linux el bitrate es fijo.
+            .when(!LINUX, |el| {
+                el.child(group(
                 tr("Red", "Network"),
                 [row(
                     tr("Bitrate dinámico", "Dynamic bitrate"),
@@ -1068,6 +1081,7 @@ impl SettingsView {
                 )],
                 cx,
             ))
+            })
             .child(group(
                 "Audio",
                 [row(
@@ -1156,10 +1170,10 @@ impl SettingsView {
                 [
                     row(
                         tr("Resolución", "Resolution"),
-                        Some(tr(
+                        Some(if LINUX { tr("Es también la resolución de salida.", "It's also the output resolution.") } else { tr(
                             "Es también la resolución de salida. Para TikTok o Instagram a la vez, activa el lienzo vertical.",
                             "It's also the output resolution. For TikTok or Instagram at the same time, turn on the vertical canvas.",
-                        )),
+                        ) }),
                         choice("resolution", main, resolutions, (video.width, video.height), live, |m, (w, h), cx| {
                             m.config.video.width = w;
                             m.config.video.height = h;
@@ -1308,8 +1322,8 @@ impl SettingsView {
         let summary = match quality {
             // En Linux todavía no hay codificador propio para grabar.
             RecordQuality::High | RecordQuality::Indistinguishable if cfg!(target_os = "linux") => tr(
-                "En Linux, por ahora, se graba con el vídeo del directo (H.264 por la GPU, el mismo bitrate): esta calidad todavía no está.",
-                "On Linux, for now, the recording uses the stream's video (H.264 on the GPU, same bitrate): this quality isn't available yet.",
+                "Las grabaciones llevan el mismo vídeo que el directo: H.264, con el bitrate que elijas en Salida.",
+                "Recordings use the same video as the stream: H.264, at the bitrate you choose in Output.",
             )
             .into(),
             RecordQuality::High => trf!(
@@ -1349,7 +1363,8 @@ impl SettingsView {
                 )],
                 app,
             ))
-            .child(
+            // En Linux se graba el vídeo del directo: no hay calidad que elegir.
+            .map(|el| if LINUX { el.child(footnote(summary, app)) } else { el.child(
                 group(
                     tr("Calidad", "Quality"),
                     [
@@ -1395,7 +1410,7 @@ impl SettingsView {
                     app,
                 )
                 .child(footnote(summary, app)),
-            )
+            ) })
     }
 
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1528,7 +1543,8 @@ impl SettingsView {
                 app_rows,
                 cx,
             ))
-            .child(
+            // Los botones extra del ratón todavía no se leen en Linux.
+            .when(!LINUX, |el| el.child(
                 v_flex()
                     .gap_2()
                     .child(group_title(tr("Botones del ratón", "Mouse buttons"), cx))
@@ -1577,7 +1593,7 @@ impl SettingsView {
                             ),
                         )
                     }),
-            )
+            ))
     }
 }
 

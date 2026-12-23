@@ -16,10 +16,19 @@ use std::sync::Arc;
 const KEEP: usize = 4;
 
 thread_local! {
-    static PAINTED: RefCell<VecDeque<Arc<RenderImage>>> = RefCell::default();
+    static PAINTED: RefCell<VecDeque<(PixelBuffer, Arc<RenderImage>)>> = RefCell::default();
 }
 
 pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, frame: &PixelBuffer) {
+    // La ventana se repinta por más cosas (el ratón, un menú): el mismo fotograma
+    // ya está en la GPU.
+    let known = PAINTED.with(|painted| painted.borrow().iter().find(|(f, _)| f.same(frame)).map(|(_, image)| image.clone()));
+    if let Some(image) = known {
+        if let Err(e) = window.paint_image(bounds, bounds, Corners::default(), image, 0, false) {
+            log::warn!("No se pudo pintar el preview: {e}");
+        }
+        return;
+    }
     let (w, h) = (frame.width() as u32, frame.height() as u32);
     let Some(buffer) = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, frame.bgra().to_vec()) else {
         return;
@@ -30,9 +39,9 @@ pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, frame: &PixelBuffer) {
     }
     PAINTED.with(|painted| {
         let mut painted = painted.borrow_mut();
-        painted.push_back(image);
+        painted.push_back((frame.clone(), image));
         while painted.len() > KEEP {
-            if let Some(old) = painted.pop_front() {
+            if let Some((_, old)) = painted.pop_front() {
                 let _ = window.drop_image(old);
             }
         }

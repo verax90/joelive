@@ -54,6 +54,15 @@ pub struct VideoEncoder {
     pub frames_encoded: Arc<AtomicU64>,
 }
 
+/// Un fotograma compartido con el preview: el codificador lo lee sin copiarlo.
+struct Shared(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl VideoEncoder {
     pub fn start(config: &VideoEncoderConfig, sink: PacketSink) -> Result<Arc<Self>> {
         gst::init().context("GStreamer no arranca")?;
@@ -166,7 +175,7 @@ impl VideoEncoder {
 
     /// Codifica un fotograma BGRA del lienzo. `pts_ns` cuenta desde el inicio
     /// de la emisión. Nunca bloquea: si la GPU va atrasada, appsrc descarta.
-    pub fn push_bgra(&self, bgra: Vec<u8>, pts_ns: u64, duration_ns: u64) {
+    pub fn push_bgra(&self, bgra: Arc<Vec<u8>>, pts_ns: u64, duration_ns: u64) {
         // Con vah264enc + iHD (26.4), forzar un IDR a mitad de GOP o rompe el
         // codificador («vaEndPicture: internal encoding error», el vídeo se para)
         // o se ignora, según el fotograma (medido: fotograma 45 rompe, 30 y 60 se
@@ -179,7 +188,7 @@ impl VideoEncoder {
                 log::warn!("El codificador no aceptó la petición de keyframe");
             }
         }
-        let mut buffer = gst::Buffer::from_mut_slice(bgra);
+        let mut buffer = gst::Buffer::from_slice(Shared(bgra));
         if let Some(b) = buffer.get_mut() {
             b.set_pts(gst::ClockTime::from_nseconds(pts_ns));
             b.set_duration(gst::ClockTime::from_nseconds(duration_ns));
