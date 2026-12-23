@@ -24,6 +24,7 @@ use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::flv::MediaPacket;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers};
 use super::recorder::Recorder;
+use super::spectrum::Spectrum;
 use super::sys::PixelBuffer;
 use super::video_encoder::{KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKind, TransitionKind, TransitionSettings, VideoSettings};
@@ -291,6 +292,8 @@ pub struct Frames {
     pub messages: Arc<Vec<crate::config::ChatMessage>>,
     /// Se está emitiendo o grabando: los mensajes de ejemplo no salen.
     pub live: bool,
+    /// Lo que suena, si alguna fuente «Visualizador» lo pide.
+    pub spectrum: Option<super::spectrum::Levels>,
 }
 
 /// Un mensaje del chat o una alerta en pantalla, y su momento de la animación.
@@ -1017,6 +1020,8 @@ impl Engine {
             let mut frame_count = 0u64;
             let mut last_beat = Instant::now();
             let mut last_adapt = Instant::now();
+            let mut spectrum: Option<(Spectrum, Instant)> = None;
+            let mut samples = Vec::new();
             let mut window = Instant::now();
             loop {
                 let Some(inner) = weak.upgrade() else { return };
@@ -1047,7 +1052,16 @@ impl Engine {
                 let skip_preview = eco && session.is_some() && frame_count % 2 == 1;
                 let (_, _, next) = super::sys::video_ticks(Instant::now(), fps);
                 let scene = inner.scene.lock().clone();
+                // Sólo se analiza el sonido si hay un visualizador a la vista.
+                let listens = |s: &Scene| s.sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Visualizer(_)));
+                let levels = listens(&scene).then(|| {
+                    let (spectrum, last) = spectrum.get_or_insert_with(|| (Spectrum::new(), Instant::now()));
+                    let secs = std::mem::replace(last, Instant::now()).elapsed().as_secs_f32();
+                    inner.mixer.recent(&mut samples);
+                    spectrum.update(&samples, super::audio::SAMPLE_RATE, secs)
+                });
                 let frames = Frames {
+                    spectrum: levels,
                     screen: inner.screen.lock().capture.as_ref().and_then(|c| c.latest()),
                     cameras: inner
                         .cameras

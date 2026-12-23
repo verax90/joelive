@@ -701,6 +701,8 @@ impl Encoding {
     }
 }
 
+pub const RECENT_SAMPLES: usize = 4096;
+
 pub struct Mixer {
     pub mic: Arc<AudioInput>,
     pub system: Arc<AudioInput>,
@@ -712,6 +714,8 @@ pub struct Mixer {
     /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
     limiter: Mutex<Limiter>,
     master_peak: PeakMeter,
+    /// Lo último que salió de la mezcla, en mono (para el visualizador de Linux).
+    recent: Mutex<VecDeque<f32>>,
     running: AtomicBool,
 }
 
@@ -724,6 +728,7 @@ impl Mixer {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: PeakMeter::default(),
+            recent: Mutex::new(VecDeque::from(vec![0.0; RECENT_SAMPLES])),
             running: AtomicBool::new(true),
         });
         let weak = Arc::downgrade(&mixer);
@@ -785,7 +790,7 @@ impl Mixer {
         }
         // Tras el limitador no debería actuar nunca; queda como red (y filtra NaN).
         let mut peak = [0f32; 2];
-        for frame in frames {
+        for frame in frames.iter_mut() {
             for ch in 0..CHANNELS {
                 let s = soft_clip(frame[ch]);
                 frame[ch] = s;
@@ -793,6 +798,11 @@ impl Mixer {
             }
         }
         self.master_peak.raise(peak);
+        {
+            let mut recent = self.recent.lock();
+            recent.drain(..frames.len().min(RECENT_SAMPLES));
+            recent.extend(frames.iter().map(|frame| frame.iter().sum::<f32>() / CHANNELS as f32));
+        }
         for encoding in self.encodings.lock().iter_mut() {
             encoding.encode(mix, block_time, discontinuity);
         }
@@ -801,6 +811,13 @@ impl Mixer {
     /// Añade una entrada a la mezcla mientras siga viva.
     pub fn add_input(&self, input: &Arc<AudioInput>) {
         self.media.lock().push(Arc::downgrade(input));
+    }
+
+    /// Las últimas `RECENT_SAMPLES` muestras de la mezcla, en mono.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn recent(&self, out: &mut Vec<f32>) {
+        out.clear();
+        out.extend(self.recent.lock().iter());
     }
 
     pub fn take_master_peak(&self) -> (f32, f32) {
@@ -891,7 +908,7 @@ mod tests {
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), recent: Mutex::new(VecDeque::from(vec![0.0; RECENT_SAMPLES])), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -921,7 +938,7 @@ mod tests {
     fn a_second_rate_keeps_the_clock_of_the_first() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), recent: Mutex::new(VecDeque::from(vec![0.0; RECENT_SAMPLES])), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
@@ -951,7 +968,7 @@ mod tests {
         let encode = |resync: bool| {
             let mixer = Mixer {
                 mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), recent: Mutex::new(VecDeque::from(vec![0.0; RECENT_SAMPLES])), running: AtomicBool::new(false),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -1148,6 +1165,7 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: PeakMeter::default(),
+            recent: Mutex::new(VecDeque::from(vec![0.0; RECENT_SAMPLES])),
             running: AtomicBool::new(false),
         };
         let input = Arc::new(AudioInput::default());
@@ -1172,6 +1190,7 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: PeakMeter::default(),
+            recent: Mutex::new(VecDeque::from(vec![0.0; RECENT_SAMPLES])),
             running: AtomicBool::new(false),
         };
         let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
@@ -1205,6 +1224,7 @@ mod tests {
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: PeakMeter::default(),
+            recent: Mutex::new(VecDeque::from(vec![0.0; RECENT_SAMPLES])),
             running: AtomicBool::new(false),
         };
         mixer.mic.set_voice_processing(true);

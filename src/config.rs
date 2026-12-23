@@ -898,6 +898,49 @@ pub enum SourceKind {
     /// «Rótulo»: título y subtítulo que entran deslizándose al mostrarlo y
     /// salen al ocultarlo.
     LowerThird(LowerThird),
+    /// «Visualizador»: barras que se mueven con lo que suena en el directo.
+    Visualizer(Visualizer),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VisualizerStyle {
+    /// Las barras crecen desde abajo.
+    #[default]
+    Bars,
+    /// Crecen desde el centro, hacia arriba y hacia abajo.
+    Centered,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [VisualizerStyle; 2] = [VisualizerStyle::Bars, VisualizerStyle::Centered];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VisualizerStyle::Bars => tr("Desde abajo", "From the bottom"),
+            VisualizerStyle::Centered => tr("Desde el centro", "From the center"),
+        }
+    }
+}
+
+/// Un visualizador de música.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Visualizer {
+    pub style: VisualizerStyle,
+    pub bars: u32,
+    /// Color de los graves (izquierda) y de los agudos (derecha).
+    pub rgb: u32,
+    pub end_rgb: u32,
+}
+
+impl Visualizer {
+    pub const BARS: std::ops::RangeInclusive<u32> = 4..=96;
+}
+
+impl Default for Visualizer {
+    fn default() -> Self {
+        Self { style: VisualizerStyle::Bars, bars: 48, rgb: 0x7C6CFF, end_rgb: 0xFF5CA8 }
+    }
 }
 
 /// Un rótulo: tu nombre, el tema del directo… Las medidas van en píxeles de lienzo.
@@ -1329,6 +1372,7 @@ impl SourceKind {
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
                 | SourceKind::LowerThird(_)
+                | SourceKind::Visualizer(_)
         )
     }
 
@@ -1365,6 +1409,7 @@ impl SourceKind {
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
             SourceKind::LowerThird(_) => tr("Rótulo", "Lower third"),
+            SourceKind::Visualizer(_) => tr("Visualizador", "Visualizer"),
         }
     }
 }
@@ -1663,6 +1708,11 @@ impl Source {
                 let k = ch / 1080.0;
                 let (w, h) = ((cw * 0.5).round(), (200.0 * k).round());
                 ((64.0 * k).round(), (ch - h - 72.0 * k).round(), w, h)
+            }
+            // A lo ancho, pegado abajo.
+            SourceKind::Visualizer(_) => {
+                let h = (ch * 0.25).round();
+                (0.0, ch - h, cw, h)
             }
             _ => (0.0, 0.0, cw, ch),
         };
@@ -2166,6 +2216,9 @@ impl Config {
                         let default = LowerThird::default();
                         l.size = finite_clamp(l.size, default.size, 8.0, 400.0);
                         l.bg_opacity = finite_clamp(l.bg_opacity, default.bg_opacity, 0.0, 1.0);
+                    }
+                    SourceKind::Visualizer(v) => {
+                        v.bars = v.bars.clamp(*Visualizer::BARS.start(), *Visualizer::BARS.end());
                     }
                     SourceKind::Countdown(c) => {
                         let default = CountdownStyle::default();

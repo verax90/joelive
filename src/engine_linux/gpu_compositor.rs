@@ -712,6 +712,11 @@ impl GpuCompositor {
                     quads.push((Quad { dst: ndc(rect, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
                     continue;
                 }
+                SourceKind::Visualizer(v) => {
+                    let levels = frames.spectrum.unwrap_or([0.0; super::spectrum::BANDS]);
+                    visualizer_quads(v, &levels, rect, opacity, (cw, ch), &mut quads);
+                    continue;
+                }
                 SourceKind::Display { .. } | SourceKind::Window { .. } if has_screen => TexKey::Screen,
                 // Sin el fondo en cuanto hay recorte (hasta entonces, la cámara tal cual).
                 SourceKind::Camera { device_id } if source.effects.remove_background && frames.cutouts.contains_key(device_id) => {
@@ -932,6 +937,31 @@ impl GpuCompositor {
     ) -> Result<Vec<u8>> {
         let out = self.compose(scene, transition, canvas, (width, height), frames, Want { full: true, preview: None })?;
         Ok(out.full.expect("lienzo pedido").to_vec())
+    }
+}
+
+/// Las barras de un visualizador. En silencio queda una línea fina.
+fn visualizer_quads(
+    v: &crate::config::Visualizer, levels: &super::spectrum::Levels, (x, y, w, h): (f32, f32, f32, f32), opacity: f32,
+    (cw, ch): (f32, f32), quads: &mut Vec<(Quad, TexKey)>,
+) {
+    let count = v.bars.clamp(*crate::config::Visualizer::BARS.start(), *crate::config::Visualizer::BARS.end());
+    let step = w / count as f32;
+    let bar_w = (step * 0.7).max(1.0);
+    let channel = |rgb: u32, shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0;
+    for i in 0..count {
+        let t = i as f32 / (count - 1) as f32;
+        let mix = |shift| (channel(v.rgb, shift) * (1.0 - t) + channel(v.end_rgb, shift) * t) * opacity;
+        let level = super::spectrum::bar(levels, i as usize, count as usize);
+        // A píxeles enteros: el borde no tiembla.
+        let bar_h = (level * h).round().max(3.0).min(h);
+        let top = match v.style {
+            crate::config::VisualizerStyle::Bars => y + h - bar_h,
+            crate::config::VisualizerStyle::Centered => y + ((h - bar_h) / 2.0).round(),
+        };
+        let left = x + i as f32 * step + (step - bar_w) / 2.0;
+        let color = [mix(16), mix(8), mix(0), opacity];
+        quads.push((Quad { dst: ndc((left, top, bar_w, bar_h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
     }
 }
 
@@ -1389,6 +1419,37 @@ mod tests {
         let feed = &gpu.feeds[&100];
         assert!(feed.entering > 0.0 && feed.entrance() < 1.0, "el nuevo está entrando");
         assert_eq!(feed.keys, vec![2, 1]);
+    }
+
+    #[test]
+    fn visualizer_bars_follow_the_sound() {
+        let Ok(mut gpu) = GpuCompositor::new() else { return };
+        let (w, h) = (640u32, 360u32);
+        let mut scene = Scene::new("música");
+        let v = crate::config::Visualizer { bars: 8, rgb: 0xFF0000, end_rgb: 0x0000FF, ..Default::default() };
+        let mut source = Source::new("barras", SourceKind::Visualizer(v), (w, h));
+        source.set_rect((0.0, 160.0, 640.0, 200.0));
+        scene.sources.push(source);
+        let mut levels = [0.0; crate::engine::spectrum::BANDS];
+        levels[..12].fill(1.0);
+        levels[84..].fill(0.5);
+        let frames = Frames { spectrum: Some(levels), ..Frames::default() };
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        // BGR en el centro de la barra `i`.
+        let at = |out: &[u8], i: u32, y: u32| {
+            let p = ((y * w + i * 80 + 40) * 4) as usize;
+            [out[p], out[p + 1], out[p + 2]]
+        };
+        assert_eq!(at(&out, 0, 165), [0, 0, 255], "graves a tope, en rojo");
+        assert_eq!(at(&out, 7, 355), [255, 0, 0], "agudos en azul");
+        assert_eq!(at(&out, 7, 240), [0, 0, 0], "sólo hasta la mitad");
+        assert_eq!(at(&out, 3, 340), [0, 0, 0], "las demás, abajo");
+        assert_ne!(at(&out, 3, 358), [0, 0, 0], "queda la línea");
+        let Some(SourceKind::Visualizer(v)) = scene.sources.first_mut().map(|s| &mut s.kind) else { unreachable!() };
+        v.style = crate::config::VisualizerStyle::Centered;
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        assert_eq!(at(&out, 7, 355), [0, 0, 0], "desde el centro");
+        assert_ne!(at(&out, 7, 260), [0, 0, 0]);
     }
 
     #[test]

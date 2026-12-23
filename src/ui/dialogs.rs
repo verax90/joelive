@@ -5,7 +5,7 @@ use super::{AppIcon, dropdown, palette, parse_hex_color, pick_path};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
     CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, Source, SourceKind,
-    TwitchAlertStyle, now_ms,
+    TwitchAlertStyle, Visualizer, VisualizerStyle, now_ms,
 };
 use crate::engine::devices::{self, CameraModes, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
@@ -38,6 +38,7 @@ pub enum NewSource {
     Color,
     Countdown,
     LowerThird,
+    Visualizer,
     ChatFeed,
     Chat,
     Browser,
@@ -73,6 +74,11 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::LowerThird => {
             let kind = SourceKind::LowerThird(crate::config::LowerThird::default());
             let id = m.add_source(tr("Rótulo", "Lower third").into(), kind, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Visualizer => {
+            let kind = SourceKind::Visualizer(Visualizer::default());
+            let id = m.add_source(tr("Visualizador", "Visualizer").into(), kind, cx);
             edit_source(m, id, window, cx);
         }
         NewSource::ChatFeed => {
@@ -361,6 +367,9 @@ struct SourceEditor {
     subtitle: Option<Entity<InputState>>,
     font_size: Option<Entity<InputState>>,
     color: Option<Entity<InputState>>,
+    /// Visualizador: el color de los agudos (el de los graves va en `color`) y cuántas barras.
+    end_color: Option<Entity<InputState>>,
+    bars: Option<Entity<InputState>>,
     path: Option<Entity<InputState>>,
     rect: [Entity<InputState>; 4],
     /// Izquierda, arriba, derecha, abajo (píxeles de la imagen original).
@@ -565,6 +574,7 @@ impl SourceEditor {
         let name = field(source.name.clone(), tr("Nombre", "Name"), cx);
         let (mut text, mut font_size, mut color, mut path) = (None, None, None, None);
         let mut subtitle = None;
+        let (mut end_color, mut bars) = (None, None);
         let (mut countdown, mut chat, mut alerts) = (None, None, None);
         let effects = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
@@ -585,6 +595,11 @@ impl SourceEditor {
                 subtitle = Some(field(l.subtitle.clone(), tr("Subtítulo (opcional)", "Subtitle (optional)"), cx));
                 font_size = Some(field(format!("{:.0}", l.size), tr("Tamaño", "Size"), cx));
                 color = Some(field(format!("#{:06X}", l.accent_rgb), "#RRGGBB", cx));
+            }
+            SourceKind::Visualizer(v) => {
+                color = Some(field(format!("#{:06X}", v.rgb), "#RRGGBB", cx));
+                end_color = Some(field(format!("#{:06X}", v.end_rgb), "#RRGGBB", cx));
+                bars = Some(field(v.bars.to_string(), "48", cx));
             }
             SourceKind::Color { rgb } => color = Some(field(format!("#{rgb:06X}"), "#RRGGBB", cx)),
             SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
@@ -709,6 +724,8 @@ impl SourceEditor {
             subtitle,
             font_size,
             color,
+            end_color,
+            bars,
             path,
             rect,
             crop,
@@ -741,6 +758,8 @@ impl SourceEditor {
         let subtitle = self.subtitle.as_ref().map(|s| read(s, cx));
         let font_size = self.font_size.as_ref().and_then(|s| number(s, cx));
         let color = self.color.as_ref().and_then(|s| parse_hex_color(&read(s, cx)));
+        let end_color = self.end_color.as_ref().and_then(|s| parse_hex_color(&read(s, cx)));
+        let bars = self.bars.as_ref().and_then(|s| number(s, cx)).map(|v| v as u32).filter(|v| Visualizer::BARS.contains(v));
         let path = self.path.as_ref().map(|s| read(s, cx));
         let rect: Vec<Option<f32>> = self.rect.iter().map(|s| number(s, cx)).collect();
         let crop: Option<Vec<Option<f32>>> = self.crop.as_ref().map(|fields| {
@@ -802,6 +821,11 @@ impl SourceEditor {
                             if let Some(c) = color {
                                 l.accent_rgb = c;
                             }
+                        }
+                        SourceKind::Visualizer(v) => {
+                            v.rgb = color.unwrap_or(v.rgb);
+                            v.end_rgb = end_color.unwrap_or(v.end_rgb);
+                            v.bars = bars.unwrap_or(v.bars);
                         }
                         SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
                             if let Some(path) = path {
@@ -1827,6 +1851,35 @@ impl Render for SourceEditor {
             Some(SourceKind::TwitchAlerts(style)) => self.alert_rows(style, cx),
             _ => Vec::new(),
         };
+        let visualizer = match kind {
+            Some(SourceKind::Visualizer(v)) => Some(v.style),
+            _ => None,
+        };
+        let style_row = visualizer.map(|style| {
+            row(
+                tr("Estilo", "Style"),
+                TabBar::new("visualizer-style")
+                    .segmented()
+                    .small()
+                    .selected_index(VisualizerStyle::ALL.iter().position(|s| *s == style).unwrap_or(0))
+                    .children(VisualizerStyle::ALL.map(|s| Tab::new().label(s.label())))
+                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                        let style = VisualizerStyle::ALL[*ix];
+                        this.change(cx, |source| {
+                            let SourceKind::Visualizer(v) = &mut source.kind else { return false };
+                            v.style = style;
+                            true
+                        });
+                    })),
+                cx,
+            )
+        });
+        // Sin nada sonando en la mezcla, las barras no se mueven.
+        let no_audio = visualizer.is_some()
+            && main.as_ref().is_some_and(|main| {
+                let audio = &main.read(cx).config.audio;
+                !audio.system_enabled && !audio.mic_enabled
+            });
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         // Formatos de la cámara elegida: se vuelven a leer si cambia (también al deshacer).
         if let Some(SourceKind::Camera { device_id }) = kind
@@ -1855,6 +1908,11 @@ impl Render for SourceEditor {
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
+            .children(style_row)
+            .when_some(self.bars.as_ref(), |el, bars| {
+                let range = format!("{}–{}", Visualizer::BARS.start(), Visualizer::BARS.end());
+                el.child(row(tr("Barras", "Bars"), div().w(px(110.)).child(Input::new(bars).suffix(hint(range, app))), app))
+            })
             .when_some(self.text.as_ref(), |el, text| {
                 let label = if self.subtitle.is_some() { tr("Título", "Title") } else { tr("Texto", "Text") };
                 el.child(row(label, Input::new(text), app))
@@ -1863,8 +1921,22 @@ impl Render for SourceEditor {
             .when(!is_countdown, |el| {
                 el.when_some(self.font_size.as_ref(), |el, size| el.child(row(tr("Tamaño (px)", "Size (px)"), Input::new(size), app)))
                     .when_some(self.color.as_ref(), |el, color| {
-                        let label = if self.subtitle.is_some() { tr("Color de la barra", "Bar color") } else { "Color" };
+                        let label = match (&self.subtitle, &self.end_color) {
+                            (Some(_), _) => tr("Color de la barra", "Bar color"),
+                            (_, Some(_)) => tr("Graves", "Bass"),
+                            _ => "Color",
+                        };
                         el.child(color_row(label, color, app))
+                    })
+                    .when_some(self.end_color.as_ref(), |el, color| el.child(color_row(tr("Agudos", "Treble"), color, app)))
+                    .when(no_audio, |el| {
+                        el.child(hint(
+                            tr(
+                                "Se mueve con lo que suena en el directo: activa el audio del sistema o el micrófono en el mezclador.",
+                                "It follows what's playing on the stream: turn on system audio or the microphone in the mixer.",
+                            ),
+                            app,
+                        ))
                     })
             })
             .when_some(self.path.as_ref(), |el, path| el.child(row(tr("Archivo", "File"), Input::new(path), app)))

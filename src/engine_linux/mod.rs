@@ -29,6 +29,7 @@ pub mod recorder;
 pub mod rtmp;
 pub mod segment;
 pub mod sounds;
+pub mod spectrum;
 pub mod sys;
 pub mod text;
 mod usage;
