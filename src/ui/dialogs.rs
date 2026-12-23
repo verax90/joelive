@@ -449,6 +449,9 @@ struct EffectsFields {
     adjust: [Entity<SliderState>; 4],
     /// Cuánto se desenfoca el fondo (0 a 1).
     blur: Entity<SliderState>,
+    /// Nitidez, viñeta y tolerancia del croma (0 a 1).
+    extra: [Entity<SliderState>; 3],
+    chroma_color: Entity<InputState>,
 }
 
 /// Campos de la fuente «Chat» (el resto son menús e interruptores).
@@ -611,7 +614,8 @@ impl SourceEditor {
         let effect_sliders = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
             let adjust = [fx.brightness, fx.contrast, fx.saturation, fx.temperature].map(|value| slider(-1., value, cx));
-            (adjust, slider(0., fx.blur, cx))
+            let extra = [fx.sharpen, fx.vignette, fx.chroma_tolerance].map(|value| slider(0., value, cx));
+            (adjust, slider(0., fx.blur, cx), extra)
         });
         let mut field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder));
@@ -627,7 +631,7 @@ impl SourceEditor {
         let mut subtitle = None;
         let (mut end_color, mut bars) = (None, None);
         let (mut countdown, mut chat, mut alerts) = (None, None, None);
-        let effects = effect_sliders.map(|(adjust, blur)| {
+        let effects = effect_sliders.map(|(adjust, blur, extra)| {
             let fx = &source.effects;
             EffectsFields {
                 radius: field(format!("{:.0}", fx.radius), "32", cx),
@@ -635,6 +639,8 @@ impl SourceEditor {
                 border_color: field(format!("#{:06X}", fx.border_rgb), "#RRGGBB", cx),
                 adjust,
                 blur,
+                extra,
+                chroma_color: field(format!("#{:06X}", fx.chroma_rgb), "#RRGGBB", cx),
             }
         });
         match &source.kind {
@@ -822,8 +828,11 @@ impl SourceEditor {
         let effect_fields = self.effects.as_ref().map(|f| {
             (number(&f.radius, cx), number(&f.border_width, cx), parse_hex_color(&read(&f.border_color, cx)))
         });
-        let effect_sliders =
-            self.effects.as_ref().map(|f| (f.adjust.each_ref().map(|s| s.read(cx).value().start()), f.blur.read(cx).value().start()));
+        let chroma_rgb = self.effects.as_ref().and_then(|f| parse_hex_color(&read(&f.chroma_color, cx)));
+        let effect_sliders = self.effects.as_ref().map(|f| {
+            let value = |s: &Entity<SliderState>| s.read(cx).value().start();
+            (f.adjust.each_ref().map(value), value(&f.blur), f.extra.each_ref().map(value))
+        });
         let countdown = self.countdown.as_ref().map(|f| CountdownInput {
             duration: parse_duration(f.duration.each_ref().map(|s| read(s, cx))),
             size: font_size,
@@ -924,10 +933,14 @@ impl SourceEditor {
                             fx.border_rgb = c;
                         }
                     }
-                    if let Some((adjust, blur)) = effect_sliders {
+                    if let Some((adjust, blur, extra)) = effect_sliders {
                         let fx = &mut source.effects;
                         [fx.brightness, fx.contrast, fx.saturation, fx.temperature] = adjust.map(|v| v.clamp(-1., 1.));
                         fx.blur = blur.clamp(0., 1.);
+                        [fx.sharpen, fx.vignette, fx.chroma_tolerance] = extra.map(|v| v.clamp(0., 1.));
+                        if let Some(c) = chroma_rgb {
+                            fx.chroma_rgb = c;
+                        }
                     }
                     source.crop
                 }) else {
@@ -1317,7 +1330,15 @@ impl SourceEditor {
                 h_flex()
                     .gap_2()
                     .child(div().w(px(110.)).child(Input::new(&fields.border_width).prefix(div().text_xs().child("Px"))))
-                    .child(div().flex_1().child(color_input(&fields.border_color, app))),
+                    .child(div().flex_1().child(color_input(&fields.border_color, app)))
+                    .when(cfg!(target_os = "linux"), |el| {
+                        el.child(
+                            flag("fx-border-turn", fx.border_animated, cx, |this, on, _, cx| {
+                                this.update_effects(|fx| fx.border_animated = on, cx)
+                            })
+                            .label(tr("Con luz que gira", "With a turning light")),
+                        )
+                    }),
                 app,
             ),
             row(
@@ -1423,7 +1444,37 @@ impl SourceEditor {
                 app,
             ));
         }
-        let touched = [fx.brightness, fx.contrast, fx.saturation, fx.temperature].iter().any(|v| *v != 0.);
+        rows.push(row(
+            tr("Croma", "Chroma key"),
+            v_flex()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            flag("fx-chroma", fx.chroma, cx, |this, on, _, cx| this.update_effects(|fx| fx.chroma = on, cx))
+                                .label(tr("Quitar un color", "Remove a colour")),
+                        )
+                        .when(fx.chroma, |el| el.child(div().flex_1().child(color_input(&fields.chroma_color, app)))),
+                )
+                .when(fx.chroma, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().w(px(90.)).flex_none().text_xs().text_color(app.theme().muted_foreground).child(tr("Tolerancia", "Tolerance")))
+                            .child(div().flex_1().child(percent_slider(&fields.extra[2], fx.chroma_tolerance))),
+                    )
+                    .child(hint(
+                        tr(
+                            "Para una tela verde o azul detrás de ti. Sube la tolerancia hasta que desaparezca; si te come a ti, bájala.",
+                            "For a green or blue cloth behind you. Raise the tolerance until it's gone; lower it if it eats into you.",
+                        ),
+                        app,
+                    ))
+                }),
+            app,
+        ));
+        let touched = [fx.brightness, fx.contrast, fx.saturation, fx.temperature, fx.sharpen, fx.vignette].iter().any(|v| *v != 0.);
         let labels = [
             (tr("Brillo", "Brightness"), fx.brightness),
             (tr("Contraste", "Contrast"), fx.contrast),
@@ -1441,6 +1492,15 @@ impl SourceEditor {
                         .child(div().flex_1().child(Slider::new(state)))
                         .child(div().w(px(40.)).flex_none().text_xs().child(format!("{:+.0}", value * 100.).replace("+0", "0")))
                 }))
+                .children([(tr("Nitidez", "Sharpness"), fx.sharpen, 0), (tr("Viñeta", "Vignette"), fx.vignette, 1)].map(
+                    |(label, value, ix)| {
+                        h_flex()
+                            .gap_3()
+                            .child(div().w(px(90.)).flex_none().text_xs().text_color(app.theme().muted_foreground).child(label))
+                            .child(div().flex_1().child(Slider::new(&fields.extra[ix])))
+                            .child(div().w(px(40.)).flex_none().text_xs().child(format!("{:.0}", value * 100.)))
+                    },
+                ))
                 .child(
                     h_flex()
                         .gap_4()
@@ -1456,7 +1516,10 @@ impl SourceEditor {
                                     .xsmall()
                                     .label(tr("Restablecer", "Reset"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        let sliders = this.effects.as_ref().map(|f| f.adjust.clone());
+                                        let sliders = this
+                                            .effects
+                                            .as_ref()
+                                            .map(|f| f.adjust.iter().chain(&f.extra[..2]).cloned().collect::<Vec<_>>());
                                         for slider in sliders.into_iter().flatten() {
                                             slider.update(cx, |state, cx| state.set_value(0., window, cx));
                                         }

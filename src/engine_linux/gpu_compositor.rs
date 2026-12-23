@@ -47,12 +47,16 @@ struct Fx {
     /// Modo (0 sin efectos, 1 con ellos, 2 sombra de la forma, 3 sombra de la
     /// silueta), aspecto (`Look`), segundos y lo que se difumina la sombra.
     mode: [f32; 4],
+    /// Viñeta, nitidez, tolerancia del croma (0: sin croma) y borde animado (1).
+    extra: [f32; 4],
+    /// Color del croma (su alfa no se usa).
+    key: [f32; 4],
 }
 
 impl Quad {
     fn bytes(&self) -> Vec<u8> {
         let fx = &self.fx;
-        let floats = [self.dst, self.uv, self.color, fx.shape, fx.border, fx.adjust, fx.mode];
+        let floats = [self.dst, self.uv, self.color, fx.shape, fx.border, fx.adjust, fx.mode, fx.extra, fx.key];
         floats.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
     }
 }
@@ -1027,12 +1031,24 @@ fn effect_quads(
         (u0, u1) = (u1, u0);
     }
     let uv = [u0, v0, u1, v1];
-    let channel = |shift: u32| ((effects.border_rgb >> shift) & 0xFF) as f32 / 255.0;
+    let rgb = |color: u32| [16, 8, 0].map(|shift| ((color >> shift) & 0xFF) as f32 / 255.0);
+    let [br, bg, bb] = rgb(effects.border_rgb);
+    let [kr, kg, kb] = rgb(effects.chroma_rgb);
+    let border_width = effects.border_width.clamp(0.0, w.min(h) / 2.0);
+    let turning = effects.border_animated && border_width > 0.0;
     let fx = Fx {
-        shape: [w, h, radius, effects.border_width.clamp(0.0, w.min(h) / 2.0)],
-        border: [channel(16), channel(8), channel(0), 1.0],
+        shape: [w, h, radius, border_width],
+        border: [br, bg, bb, 1.0],
         adjust: [effects.brightness, effects.contrast, effects.saturation, effects.temperature],
-        mode: [1.0, effects.look as u8 as f32, if effects.look.is_animated() { seconds } else { 0.0 }, 0.0],
+        mode: [1.0, effects.look as u8 as f32, if effects.look.is_animated() || turning { seconds } else { 0.0 }, 0.0],
+        extra: [
+            effects.vignette,
+            effects.sharpen,
+            // Nunca 0 con el croma puesto: es lo que lo enciende.
+            if effects.chroma { effects.chroma_tolerance.max(0.01) } else { 0.0 },
+            f32::from(u8::from(turning)),
+        ],
+        key: [kr, kg, kb, 1.0],
     };
     if effects.shadow {
         let blur = (w.min(h) * 0.05).clamp(6.0, 48.0);
@@ -1675,6 +1691,20 @@ mod tests {
         let warm = draw(&|fx| fx.temperature = 1.0);
         assert!(warm(100, 90)[2] < 110 && warm(100, 90)[0] > 21);
         assert!(gray(draw(&|fx| fx.look = Look::BlackWhite)(220, 90)));
+        // Viñeta: el centro igual, las esquinas más oscuras.
+        let vignette = draw(&|fx| fx.vignette = 1.0);
+        assert!(near(vignette(120, 90), plain(120, 90)) && vignette(84, 49)[2] < 80, "{:?}", vignette(84, 49));
+        // Nitidez: lo liso no cambia; junto al corte entre colores, sí.
+        let sharp = draw(&|fx| fx.sharpen = 1.0);
+        assert!(near(sharp(100, 90), blue) && near(sharp(220, 90), orange));
+        assert!((155..166).any(|x| !near(sharp(x, 90), plain(x, 90))));
+        // Croma: el color elegido deja ver el fondo; el otro sigue ahí.
+        let keyed = draw(&|fx| (fx.chroma, fx.chroma_rgb) = (true, 0x142878));
+        assert!(near(keyed(100, 90), green) && near(keyed(220, 90), orange), "{:?} {:?}", keyed(100, 90), keyed(220, 90));
+        // Borde animado: el mismo borde, pero no de un solo tono.
+        let ring = draw(&|fx| (fx.border_width, fx.border_rgb, fx.border_animated) = (8.0, 0xFF00FF, true));
+        assert!(near(ring(100, 90), blue) && !near(ring(84, 90), blue));
+        assert!(!near(ring(84, 90), ring(236, 90)) || !near(ring(160, 49), ring(160, 131)));
         for look in Look::ALL.into_iter().skip(1) {
             let styled = draw(&|fx| fx.look = look);
             assert!((80..240).step_by(5).any(|x| !near(styled(x, 90), plain(x, 90))), "{look:?} no cambia nada");

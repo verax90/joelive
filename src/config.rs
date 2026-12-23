@@ -1094,6 +1094,17 @@ pub struct Effects {
     /// Hacia el azul (-1) o el naranja (1).
     pub temperature: f32,
     pub look: Look,
+    /// Contornos más marcados (0–1).
+    pub sharpen: f32,
+    /// Esquinas oscurecidas (0–1).
+    pub vignette: f32,
+    /// Croma: lo que sea de `chroma_rgb` queda transparente.
+    pub chroma: bool,
+    pub chroma_rgb: u32,
+    /// Cuánto puede alejarse un color del elegido y quitarse igualmente (0–1).
+    pub chroma_tolerance: f32,
+    /// El borde lleva una luz que da vueltas.
+    pub border_animated: bool,
 }
 
 /// Aspecto con estilo de una fuente.
@@ -1106,10 +1117,24 @@ pub enum Look {
     Vhs,
     Pixel,
     Glitch,
+    /// Sombras frías y luces cálidas, como en el cine.
+    Cinema,
+    Warm,
+    Cool,
 }
 
 impl Look {
-    pub const ALL: [Look; 6] = [Look::None, Look::BlackWhite, Look::Sepia, Look::Vhs, Look::Pixel, Look::Glitch];
+    pub const ALL: [Look; 9] = [
+        Look::None,
+        Look::Cinema,
+        Look::Warm,
+        Look::Cool,
+        Look::BlackWhite,
+        Look::Sepia,
+        Look::Vhs,
+        Look::Pixel,
+        Look::Glitch,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1119,6 +1144,9 @@ impl Look {
             Look::Vhs => "VHS",
             Look::Pixel => tr("Píxel", "Pixel"),
             Look::Glitch => "Glitch",
+            Look::Cinema => tr("Cine", "Cinema"),
+            Look::Warm => tr("Cálido", "Warm"),
+            Look::Cool => tr("Frío", "Cool"),
         }
     }
 
@@ -1147,6 +1175,12 @@ impl Default for Effects {
             saturation: 0.0,
             temperature: 0.0,
             look: Look::None,
+            sharpen: 0.0,
+            vignette: 0.0,
+            chroma: false,
+            chroma_rgb: 0x00B140,
+            chroma_tolerance: 0.4,
+            border_animated: false,
         }
     }
 }
@@ -2342,6 +2376,9 @@ impl Config {
                 source.effects.radius = finite_clamp(source.effects.radius, effects.radius, 0.0, 8192.0);
                 source.effects.border_width = finite_clamp(source.effects.border_width, effects.border_width, 0.0, 512.0);
                 source.effects.blur = finite_clamp(source.effects.blur, effects.blur, 0.0, 1.0);
+                source.effects.sharpen = finite_clamp(source.effects.sharpen, 0.0, 0.0, 1.0);
+                source.effects.vignette = finite_clamp(source.effects.vignette, 0.0, 0.0, 1.0);
+                source.effects.chroma_tolerance = finite_clamp(source.effects.chroma_tolerance, effects.chroma_tolerance, 0.0, 1.0);
                 let fx = &mut source.effects;
                 for v in [&mut fx.brightness, &mut fx.contrast, &mut fx.saturation, &mut fx.temperature] {
                     *v = finite_clamp(*v, 0.0, -1.0, 1.0);

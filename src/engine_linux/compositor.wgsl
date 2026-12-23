@@ -2,6 +2,7 @@
 struct U {
     dst: vec4<f32>, uv: vec4<f32>, color: vec4<f32>,
     shape: vec4<f32>, border: vec4<f32>, adjust: vec4<f32>, mode: vec4<f32>,
+    extra: vec4<f32>, key: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var t: texture_2d<f32>;
@@ -51,6 +52,29 @@ fn adjusted(color: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3(0.0), vec3(1.0));
 }
 
+// Sólo el color, sin la luz: ahí un fondo de croma es casi un punto, con sus sombras y todo.
+fn tint(c: vec3<f32>) -> vec2<f32> {
+    return vec2(dot(c, vec3(-0.169, -0.331, 0.5)), dot(c, vec3(0.5, -0.419, -0.081)));
+}
+
+// Quita el color del croma: transparente lo que se le parece, y sin su reflejo lo de cerca.
+fn keyed(c: vec4<f32>) -> vec4<f32> {
+    let tolerance = u.extra.z;
+    if tolerance <= 0.0 {
+        return c;
+    }
+    let far = distance(tint(c.rgb), tint(u.key.rgb));
+    let reach = 0.04 + tolerance * 0.5;
+    var rgb = c.rgb;
+    let spill = 1.0 - smoothstep(reach, reach * 2.2, far);
+    if u.key.g > max(u.key.r, u.key.b) {
+        rgb.g = mix(rgb.g, min(rgb.g, max(rgb.r, rgb.b)), spill);
+    } else if u.key.b > max(u.key.r, u.key.g) {
+        rgb.b = mix(rgb.b, min(rgb.b, max(rgb.r, rgb.g)), spill);
+    }
+    return vec4(rgb, c.a * smoothstep(reach * 0.75, reach * 1.25, far));
+}
+
 // Rojo, verde y azul leídos en sitios distintos, sin premultiplicar.
 fn split(at: vec2<f32>, by: vec2<f32>) -> vec4<f32> {
     let m = image(at);
@@ -86,9 +110,18 @@ fn styled(at: vec2<f32>, look: i32, time: f32) -> vec4<f32> {
         let shift = (hash(vec2(row, tick + 11.0)) - 0.5) * 0.24 * hit;
         c = split(at + vec2(shift, 0.0), vec2(0.0025 + 0.012 * burst * hash(vec2(tick, 5.0)), 0.0));
     } else {
-        let m = image(at);
+        var m = image(at);
+        let sharpen = u.extra.y;
+        if sharpen > 0.0 {
+            // Lo que se aparta de sus vecinos, se aparta más.
+            let px = 1.0 / vec2<f32>(textureDimensions(t)) / abs(u.uv.zw - u.uv.xy);
+            let around = image(at + vec2(px.x, 0.0)) + image(at - vec2(px.x, 0.0))
+                + image(at + vec2(0.0, px.y)) + image(at - vec2(0.0, px.y));
+            m = vec4(clamp(m.rgb + (m.rgb * 4.0 - around.rgb) * sharpen * 0.6, vec3(0.0), vec3(m.a)), m.a);
+        }
         c = vec4(m.rgb / max(m.a, 0.001), m.a);
     }
+    c = keyed(c);
     var rgb = adjusted(c.rgb);
     if look == 1 {
         rgb = vec3(luma(rgb));
@@ -101,6 +134,21 @@ fn styled(at: vec2<f32>, look: i32, time: f32) -> vec4<f32> {
     } else if look == 4 {
         // Pocos tonos por canal, como una consola antigua.
         rgb = floor(rgb * 7.0 + 0.5) / 7.0;
+    } else if look == 6 {
+        // Cine: sombras hacia el azul verdoso, luces hacia el naranja y algo más de contraste.
+        let l = luma(rgb);
+        rgb = mix(rgb * vec3(0.88, 1.02, 1.12), rgb, smoothstep(0.0, 0.55, l));
+        rgb = mix(rgb, rgb * vec3(1.1, 1.0, 0.86), smoothstep(0.4, 0.95, l));
+        rgb = mix(vec3(luma(rgb)), (rgb - 0.5) * 1.14 + 0.5, 0.9);
+    } else if look == 7 {
+        rgb = mix(vec3(luma(rgb)), rgb * vec3(1.09, 1.02, 0.88) + vec3(0.015, 0.005, 0.0), 1.08);
+    } else if look == 8 {
+        rgb = mix(vec3(luma(rgb)), (rgb * vec3(0.9, 1.0, 1.1) - 0.5) * 1.06 + 0.5, 0.94);
+    }
+    rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    let vignette = u.extra.x;
+    if vignette > 0.0 {
+        rgb *= 1.0 - vignette * 0.85 * smoothstep(0.45, 1.3, length((at - 0.5) * 2.0));
     }
     return vec4(rgb, c.a);
 }
@@ -132,7 +180,15 @@ fn styled(at: vec2<f32>, look: i32, time: f32) -> vec4<f32> {
     var out = vec4(c.rgb * c.a, c.a);
     let width = u.shape.w;
     if width > 0.0 {
-        out = mix(out, vec4(u.border.rgb, 1.0), smoothstep(-0.7, 0.7, d + width));
+        var ring = u.border.rgb;
+        if u.extra.w > 0.5 {
+            // Una luz que da vueltas: la cabeza casi blanca y la cola del color del borde.
+            let from_center = v.at * u.shape.xy - u.shape.xy * 0.5;
+            let turn = atan2(from_center.y, from_center.x) - u.mode.z * 2.2;
+            let glow = pow(0.5 + 0.5 * cos(turn), 3.0);
+            ring = clamp(ring * (0.3 + 0.7 * glow) + vec3(pow(glow, 8.0) * 0.6), vec3(0.0), vec3(1.0));
+        }
+        out = mix(out, vec4(ring, 1.0), smoothstep(-0.7, 0.7, d + width));
     }
     // Sin esquinas redondas el borde del rectángulo ya es exacto.
     let cover = select(1.0, 1.0 - smoothstep(-0.7, 0.7, d), u.shape.z > 0.0);
