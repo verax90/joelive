@@ -3114,6 +3114,10 @@ pub fn content_size(window: &Window) -> Size<Pixels> {
     Size { width: size.width - edges.left - edges.right, height: size.height - edges.top - edges.bottom }
 }
 
+/// Hueco a la derecha de las listas con controles: la barra de desplazamiento
+/// flota encima (4 px de margen y 8 de ancho) y si no, queda pegada a ellos.
+const SCROLLBAR_GUTTER: Pixels = px(18.);
+
 /// Ancho máximo de cada columna para que quepan todas: en una ventana estrecha
 /// las fijas ceden lo que falta (sin bajar de su mínimo) y las demás no se
 /// salen por la derecha. `widths`: los anchos que tendrían.
@@ -3635,7 +3639,7 @@ impl Dock {
                     move |menu, _, _| source_menu(menu, &weak, id, can_paste)
                 })
         });
-        let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
+        let list = v_flex().size_full().p_1().pr(SCROLLBAR_GUTTER).gap_0p5().overflow_y_scrollbar().children(rows);
         let body = div().id("sources-list").size_full().child(list).context_menu({
             let weak = main.downgrade();
             move |menu, _, _| menu.item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
@@ -3743,7 +3747,7 @@ impl Dock {
                        enable: fn(&mut MainView)| {
             let db = if volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * volume.log10()) };
             let state = if !enabled {
-                tr("desactivado", "disabled")
+                tr("apagado", "off")
             } else if live {
                 ""
             } else {
@@ -3817,6 +3821,8 @@ impl Dock {
         };
         let body = v_flex()
             .size_full()
+            // Cada canal ya lleva su margen.
+            .pr(SCROLLBAR_GUTTER - px(12.))
             .overflow_y_scrollbar()
             .child(channel(
                 "mute-mic",
@@ -4092,7 +4098,7 @@ impl Dock {
             );
         let rows: Vec<_> =
             m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
-        panel("Destinos", "Destinations", actions, v_flex().size_full().p_1().overflow_y_scrollbar().children(rows), cx)
+        panel("Destinos", "Destinations", actions, v_flex().size_full().p_1().pr(SCROLLBAR_GUTTER).overflow_y_scrollbar().children(rows), cx)
     }
 
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.
