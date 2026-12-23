@@ -16,6 +16,8 @@ pub mod devices;
 pub mod enhanced;
 #[path = "../engine/flv.rs"]
 pub mod flv;
+#[path = "../engine/governor.rs"]
+mod governor;
 #[path = "../engine/gpu.rs"]
 pub mod gpu;
 pub mod gpu_compositor;

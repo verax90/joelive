@@ -6,6 +6,7 @@ pub mod core;
 pub mod devices;
 pub mod enhanced;
 pub mod flv;
+mod governor;
 pub mod gpu;
 pub mod media;
 pub mod output;

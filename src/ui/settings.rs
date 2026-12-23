@@ -118,7 +118,6 @@ fn section_lead(ix: usize) -> &'static str {
             tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas.")
         },
         3 => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
-        4 if LINUX => tr("Dónde se guardan las grabaciones.", "Where recordings go."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         _ if LINUX => tr("Idioma y tamaño de la interfaz.", "Language and interface size."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
@@ -1063,9 +1062,7 @@ impl SettingsView {
                 .map(|(_, row)| row),
                 cx,
             ))
-            // En Linux el bitrate es fijo.
-            .when(!LINUX, |el| {
-                el.child(group(
+            .child(group(
                 tr("Red", "Network"),
                 [row(
                     tr("Bitrate dinámico", "Dynamic bitrate"),
@@ -1081,7 +1078,6 @@ impl SettingsView {
                 )],
                 cx,
             ))
-            })
             .child(group(
                 "Audio",
                 [row(
@@ -1316,16 +1312,16 @@ impl SettingsView {
         );
         let app: &App = cx;
         let codec_name = match codec {
-            RecordCodec::Hevc => "HEVC",
-            RecordCodec::H264 => "H.264",
+            // En Linux se graba siempre en H.264.
+            RecordCodec::Hevc if !LINUX => "HEVC",
+            _ => "H.264",
         };
+        let video = &m.config.video;
+        let size = quality.bitrate_kbps(video.width, video.height, video.fps).map(|kbps| {
+            // kbps × 3600 s / 8 bits / 10⁶ = GB por hora.
+            trf!("Ocupa hasta unos {} GB por hora.", "Takes up to about {} GB per hour.", (f64::from(kbps) * 0.00045).ceil())
+        });
         let summary = match quality {
-            // En Linux todavía no hay codificador propio para grabar.
-            RecordQuality::High | RecordQuality::Indistinguishable if cfg!(target_os = "linux") => tr(
-                "Las grabaciones llevan el mismo vídeo que el directo: H.264, con el bitrate que elijas en Salida.",
-                "Recordings use the same video as the stream: H.264, at the bitrate you choose in Output.",
-            )
-            .into(),
             RecordQuality::High => trf!(
                 "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps): texto y detalles nítidos sin depender del bitrate de emisión.",
                 "Uses its own {codec_name} hardware encoder at high constant quality ({}×{} {} fps): sharp text and detail regardless of the stream bitrate.",
@@ -1363,8 +1359,7 @@ impl SettingsView {
                 )],
                 app,
             ))
-            // En Linux se graba el vídeo del directo: no hay calidad que elegir.
-            .map(|el| if LINUX { el.child(footnote(summary, app)) } else { el.child(
+            .child(
                 group(
                     tr("Calidad", "Quality"),
                     [
@@ -1406,11 +1401,14 @@ impl SettingsView {
                             ),
                             app,
                         ),
-                    ],
+                    ]
+                    .into_iter()
+                    .take(if LINUX { 1 } else { 2 }),
                     app,
                 )
-                .child(footnote(summary, app)),
-            ) })
+                .child(footnote(summary, app))
+                .children(size.map(|size| footnote(size, app))),
+            )
     }
 
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {

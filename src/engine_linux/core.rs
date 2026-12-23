@@ -6,8 +6,8 @@
 //! destinos RTMP con el `Broadcaster` de Midulive. La pantalla llega del portal
 //! de Wayland por PipeWire (`capture.rs`); el micro y el audio del sistema, de
 //! PipeWire, y se mezclan y codifican en AAC con el mezclador de Midulive.
-//! El mismo codificador alimenta la emisión y la grabación en MP4 (el escritor
-//! de Midulive) a través de un `Hub`. Todavía sin lienzo vertical ni Enhanced
+//! La grabación en MP4 (el escritor de Midulive) lleva su propio codificador,
+//! salvo que se elija el de la emisión; cada uno reparte por su `Hub`. Todavía sin lienzo vertical ni Enhanced
 //! Broadcasting.
 
 use super::video::VideoPlayer;
@@ -19,6 +19,7 @@ use super::compositor;
 use super::gpu_compositor::{Composed, GpuCompositor, Want};
 use super::enhanced::EnhancedState;
 use super::flv::{self, StreamInfo};
+use super::governor::{ADAPT_INTERVAL, Governor};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::flv::MediaPacket;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers};
@@ -142,13 +143,114 @@ struct Transition {
     kind: TransitionKind,
 }
 
-/// El codificador en marcha (mientras se emite o se graba) y su reparto.
-struct Session {
-    started: Instant,
+/// Reparte el audio, que se codifica una vez, a la emisión y a la grabación.
+#[derive(Default)]
+struct AudioFan {
+    hubs: Mutex<Vec<Arc<Hub>>>,
+    /// Para quien se suma con el audio ya en marcha.
+    header: Mutex<Option<MediaPacket>>,
+}
+
+impl AudioFan {
+    fn push(&self, pkt: &MediaPacket) {
+        let hubs = self.hubs.lock();
+        if pkt.header {
+            *self.header.lock() = Some(pkt.clone());
+        }
+        for hub in hubs.iter() {
+            hub.push(pkt);
+        }
+    }
+
+    fn add(&self, hub: &Arc<Hub>) {
+        let mut hubs = self.hubs.lock();
+        if let Some(header) = self.header.lock().as_ref() {
+            hub.push(header);
+        }
+        hubs.push(hub.clone());
+    }
+
+    fn remove(&self, hub: &Arc<Hub>) {
+        self.hubs.lock().retain(|h| !Arc::ptr_eq(h, hub));
+    }
+}
+
+/// Un codificador de vídeo en marcha y a quién reparte.
+struct Track {
     encoder: Arc<VideoEncoder>,
     hub: Arc<Hub>,
     info: StreamInfo,
     request_keyframe: KeyframeRequester,
+    governor: Option<Mutex<Governor>>,
+}
+
+impl Track {
+    /// Con `record`, el de la grabación con calidad propia.
+    fn open(video: &VideoSettings, config: &Config, record: Option<u32>) -> Result<Self> {
+        let output = &config.output;
+        let info = StreamInfo {
+            width: video.width,
+            height: video.height,
+            fps: video.fps,
+            video_kbps: record.unwrap_or(output.video_bitrate_kbps),
+            audio_kbps: output.audio_bitrate_kbps,
+            hevc: false,
+        };
+        let hub = Arc::new(Hub::default());
+        hub.headers.lock().update(&flv::metadata_packet(&info));
+        let to_hub = hub.clone();
+        let encoder = VideoEncoder::start(
+            &VideoEncoderConfig {
+                width: video.width,
+                height: video.height,
+                fps: video.fps,
+                bitrate_kbps: info.video_kbps,
+                keyframe_interval_sec: output.keyframe_interval_sec,
+                variable: record.is_some(),
+            },
+            Box::new(move |pkt| to_hub.push(&pkt)),
+        )?;
+        let weak = Arc::downgrade(&encoder);
+        let request_keyframe: KeyframeRequester = Arc::new(move |_, need| {
+            if let Some(encoder) = weak.upgrade() {
+                encoder.request(need);
+            }
+        });
+        let governor =
+            (record.is_none() && output.dynamic_bitrate).then(|| Mutex::new(Governor::new(info.video_kbps, 1)));
+        Ok(Self { encoder, hub, info, request_keyframe, governor })
+    }
+
+    /// Bitrate dinámico: baja si la red no da abasto y sube al recuperarse.
+    fn adapt(&self, now: Instant) {
+        let Some(governor) = &self.governor else { return };
+        let current = self.encoder.bitrate_kbps();
+        let next = match self.hub.broadcaster.read().as_ref() {
+            Some(broadcaster) => governor.lock().step(&broadcaster.queue_samples(), current, now),
+            // Se dejó de emitir y se sigue grabando este vídeo: sin red de por medio.
+            None => (current < self.info.video_kbps).then_some(self.info.video_kbps),
+        };
+        if let Some(kbps) = next {
+            self.encoder.set_bitrate(kbps);
+            log::info!("Bitrate dinámico: {current} → {kbps} kbps");
+        }
+    }
+}
+
+/// Lo que está en marcha mientras se emite o se graba.
+struct Session {
+    started: Instant,
+    audio: Arc<AudioFan>,
+    /// El vídeo de la emisión (y de la grabación, si es «igual que la emisión»).
+    stream: Option<Track>,
+    /// El de la grabación con calidad propia.
+    record: Option<Track>,
+}
+
+impl Session {
+    fn track(&mut self, record: bool) -> &mut Option<Track> {
+        if record { &mut self.record } else { &mut self.stream }
+    }
 }
 
 /// La captura de pantalla: una sola sesión del portal para todas las fuentes
@@ -781,84 +883,75 @@ impl Engine {
         self.inner.record_started.lock().is_some()
     }
 
-    /// Arranca el codificador y el audio si no lo están (para emitir o grabar)
-    /// e instala la salida con `install`. En una sesión nueva se instala antes
-    /// de publicarla: el hilo de render no codifica nada hasta entonces, así
-    /// que la salida recibe el primer keyframe (el driver iHD no deja forzar
-    /// otro durante el primer GOP).
-    fn with_session<R>(
-        &self, config: &Config, install: impl FnOnce(&Arc<Hub>, &StreamInfo, &KeyframeRequester) -> Result<R>,
+    /// Arranca el codificador (el de la emisión o, con `record`, uno propio
+    /// para grabar a ese bitrate) y el audio si no lo están, e instala la
+    /// salida con `install`. Un codificador nuevo se publica después de
+    /// instalarla: el hilo de render no le manda nada hasta entonces, así que
+    /// la salida recibe el primer keyframe (el driver iHD no deja forzar otro
+    /// durante el primer GOP).
+    fn with_track<R>(
+        &self, config: &Config, record: Option<u32>,
+        install: impl FnOnce(&Arc<Hub>, &StreamInfo, &KeyframeRequester) -> Result<R>,
     ) -> Result<R> {
         let mut guard = self.inner.session.lock();
-        if let Some(s) = guard.as_ref() {
-            let result = install(&s.hub, &s.info, &s.request_keyframe);
+        if let Some(track) = guard.as_mut().and_then(|s| s.track(record.is_some()).as_ref()) {
+            let result = install(&track.hub, &track.info, &track.request_keyframe);
             if result.is_ok() {
-                (s.request_keyframe)(None, super::video_encoder::KeyframeNeed::Now);
+                (track.request_keyframe)(None, super::video_encoder::KeyframeNeed::Now);
             }
             return result;
         }
-        let video = config.video.clone();
-        *self.inner.video.lock() = video.clone();
-        let info = StreamInfo {
-            width: video.width,
-            height: video.height,
-            fps: video.fps,
-            video_kbps: config.output.video_bitrate_kbps,
-            audio_kbps: config.output.audio_bitrate_kbps,
-            hevc: false,
-        };
-        let hub = Arc::new(Hub::default());
-        hub.headers.lock().update(&flv::metadata_packet(&info));
-        let to_hub = hub.clone();
-        let encoder = VideoEncoder::start(
-            &VideoEncoderConfig {
-                width: video.width,
-                height: video.height,
-                fps: video.fps,
-                bitrate_kbps: info.video_kbps,
-                keyframe_interval_sec: config.output.keyframe_interval_sec,
-            },
-            Box::new(move |pkt| to_hub.push(&pkt)),
-        )?;
-        let weak = Arc::downgrade(&encoder);
-        let request_keyframe: KeyframeRequester = Arc::new(move |_, need| {
-            if let Some(encoder) = weak.upgrade() {
-                encoder.request(need);
-            }
-        });
-        // El audio marca el inicio: sus tiempos y los del vídeo cuentan desde aquí.
-        let to_hub = hub.clone();
-        let started = match self.inner.mixer.start_encoding(info.audio_kbps, Box::new(move |pkt| to_hub.push(&pkt))) {
-            Ok(started) => started,
-            Err(e) => {
-                encoder.stop();
-                return Err(e);
-            }
-        };
-        match install(&hub, &info, &request_keyframe) {
+        // Con algo ya en marcha, el lienzo no cambia de tamaño.
+        let video = if guard.is_some() { self.inner.video.lock().clone() } else { config.video.clone() };
+        let track = Track::open(&video, config, record)?;
+        let fresh = guard.is_none();
+        if fresh {
+            *self.inner.video.lock() = video;
+            let audio = Arc::new(AudioFan::default());
+            let fan = audio.clone();
+            // El audio marca el inicio: sus tiempos y los del vídeo cuentan desde aquí.
+            let started =
+                self.inner.mixer.start_encoding(config.output.audio_bitrate_kbps, Box::new(move |pkt| fan.push(&pkt)))?;
+            *guard = Some(Session { started, audio, stream: None, record: None });
+        }
+        let Some(session) = guard.as_mut() else { bail!("sin sesión") };
+        session.audio.add(&track.hub);
+        match install(&track.hub, &track.info, &track.request_keyframe) {
             Ok(result) => {
-                *guard = Some(Session { started, encoder, hub, info, request_keyframe });
+                *session.track(record.is_some()) = Some(track);
                 Ok(result)
             }
             Err(e) => {
-                drop(guard);
-                self.inner.mixer.stop_encoding();
-                encoder.stop();
+                session.audio.remove(&track.hub);
+                if fresh {
+                    *guard = None;
+                    self.inner.mixer.stop_encoding();
+                }
                 Err(e)
             }
         }
     }
 
-    /// Para el codificador y el audio si ya no hay emisión ni grabación.
+    /// Para los codificadores que ya no usa nadie, y el audio si no queda ninguno.
     fn end_idle_session(&self) {
         let mut guard = self.inner.session.lock();
-        if !guard.as_ref().is_some_and(|s| s.hub.idle()) {
-            return;
+        let Some(session) = guard.as_mut() else { return };
+        let audio = session.audio.clone();
+        let mut ended = Vec::new();
+        for slot in [&mut session.stream, &mut session.record] {
+            if let Some(track) = slot.take_if(|t| t.hub.idle()) {
+                audio.remove(&track.hub);
+                ended.push(track);
+            }
         }
-        let Some(session) = guard.take() else { return };
+        if session.stream.is_none() && session.record.is_none() {
+            *guard = None;
+            self.inner.mixer.stop_encoding();
+        }
         drop(guard);
-        self.inner.mixer.stop_encoding();
-        session.encoder.stop();
+        for track in ended {
+            track.encoder.stop();
+        }
     }
 
     pub fn start_stream(&self, config: &Config) -> Result<()> {
@@ -886,8 +979,7 @@ impl Engine {
         }
 
         let workers = self.inner.output_workers.clone();
-        let mixer = self.inner.mixer.clone();
-        let (info_video, info_fps, size, audio_kbps) = self.with_session(config, |hub, info, request_keyframe| {
+        let (info_video, info_fps, size, audio_kbps) = self.with_track(config, None, |hub, info, request_keyframe| {
             let options = BroadcastOptions {
                 hevc: false,
                 auto_reconnect: config.output.auto_reconnect,
@@ -897,17 +989,11 @@ impl Engine {
             let headers = hub.headers.lock().clone();
             *hub.broadcaster.write() = Some(Broadcaster::start(workers, &main, options, headers, request_keyframe.clone()));
             hub.sync_headers();
-            // Destinos que piden otra frecuencia (Instagram, 44,1 kHz): una codificación más.
-            let mut rates: Vec<u32> = main.iter().map(|d| d.platform.audio_rate()).filter(|r| *r != 48_000).collect();
-            rates.dedup();
-            for rate in rates {
-                let to_hub = hub.clone();
-                if let Err(e) = mixer.add_rate(rate, info.audio_kbps, Box::new(move |pkt| to_hub.push(&pkt))) {
-                    log::warn!("Sin audio a {rate} Hz: {e:#}");
-                }
-            }
             Ok((info.video_kbps, info.fps, (info.width, info.height), info.audio_kbps))
         })?;
+        for dest in &main {
+            self.add_audio_rate(dest);
+        }
         *self.inner.stream_started.lock() = Some(Instant::now());
         let names: Vec<&str> = main.iter().map(|d| d.name.as_str()).collect();
         log::info!(
@@ -930,13 +1016,23 @@ impl Engine {
             let mut rendered = 0u32;
             let mut frame_count = 0u64;
             let mut last_beat = Instant::now();
+            let mut last_adapt = Instant::now();
             let mut window = Instant::now();
             loop {
                 let Some(inner) = weak.upgrade() else { return };
                 if !inner.running.load(Ordering::Acquire) {
                     return;
                 }
-                let session = inner.session.lock().as_ref().map(|s| (s.encoder.clone(), s.started));
+                let session = inner.session.lock().as_ref().map(|s| {
+                    if last_adapt.elapsed() >= ADAPT_INTERVAL {
+                        last_adapt = Instant::now();
+                        if let Some(track) = &s.stream {
+                            track.adapt(last_adapt);
+                        }
+                    }
+                    let encoders = [&s.stream, &s.record].map(|t| t.as_ref().map(|t| t.encoder.clone()));
+                    (encoders, s.started)
+                });
                 if session.is_none() && !inner.preview_visible() {
                     inner.render_fps_x100.store(0, Ordering::Relaxed);
                     drop(inner);
@@ -1033,9 +1129,11 @@ impl Engine {
                     }
                 };
 
-                if let (Some((encoder, started)), Some(full)) = (session, composed.full) {
+                if let (Some((encoders, started)), Some(full)) = (session, composed.full) {
                     let pts = started.elapsed().as_nanos() as u64;
-                    encoder.push_bgra(full, pts, 1_000_000_000 / u64::from(fps));
+                    for encoder in encoders.into_iter().flatten() {
+                        encoder.push_bgra(full.clone(), pts, 1_000_000_000 / u64::from(fps));
+                    }
                 }
                 let fresh = composed.preview.is_some_and(|new| {
                     let old = inner.preview.lock().replace(new.clone());
@@ -1068,12 +1166,28 @@ impl Engine {
         }
     }
 
+    /// Un destino que pide otra frecuencia (Instagram, 44,1 kHz) necesita una
+    /// codificación de audio más.
+    fn add_audio_rate(&self, dest: &Destination) {
+        let rate = dest.platform.audio_rate();
+        let guard = self.inner.session.lock();
+        let Some((session, track)) = guard.as_ref().and_then(|s| Some((s, s.stream.as_ref()?))) else { return };
+        if rate == 48_000 {
+            return;
+        }
+        let fan = session.audio.clone();
+        if let Err(e) = self.inner.mixer.add_rate(rate, track.info.audio_kbps, Box::new(move |pkt| fan.push(&pkt))) {
+            log::warn!("Sin audio a {rate} Hz: {e:#}");
+        }
+    }
+
     pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
         if config.dest_canvas(dest) != Canvas::Main {
             bail!(tr("El lienzo vertical todavía no funciona en Linux", "The vertical canvas doesn't work on Linux yet"));
         }
-        if let Some(session) = self.inner.session.lock().as_ref()
-            && let Some(b) = session.hub.broadcaster.write().as_mut()
+        self.add_audio_rate(dest);
+        if let Some(track) = self.inner.session.lock().as_ref().and_then(|s| s.stream.as_ref())
+            && let Some(b) = track.hub.broadcaster.write().as_mut()
         {
             b.add(&dest.for_stream());
         }
@@ -1081,8 +1195,8 @@ impl Engine {
     }
 
     pub fn remove_destination(&self, id: u64) {
-        if let Some(session) = self.inner.session.lock().as_ref()
-            && let Some(b) = session.hub.broadcaster.write().as_mut()
+        if let Some(track) = self.inner.session.lock().as_ref().and_then(|s| s.stream.as_ref())
+            && let Some(b) = track.hub.broadcaster.write().as_mut()
         {
             b.remove(id);
         }
@@ -1098,7 +1212,7 @@ impl Engine {
         let Some(session) = guard.as_ref() else { return false };
         let now = Instant::now();
         let cutoff = now.saturating_duration_since(session.started).as_millis() as u32;
-        let requested = session.hub.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff));
+        let requested = session.stream.as_ref().is_some_and(|t| t.hub.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff)));
         if requested {
             self.inner.mixer.resync(now);
         }
@@ -1107,7 +1221,7 @@ impl Engine {
 
     pub fn stop_stream(&self) {
         let Some(started) = self.inner.stream_started.lock().take() else { return };
-        let hub = self.inner.session.lock().as_ref().map(|s| s.hub.clone());
+        let hub = self.inner.session.lock().as_ref().and_then(|s| s.stream.as_ref()).map(|t| t.hub.clone());
         if let Some(b) = hub.and_then(|h| h.broadcaster.write().take()) {
             b.stop();
         }
@@ -1116,7 +1230,8 @@ impl Engine {
     }
 
     /// Graba el lienzo principal en MP4 (H.264 + AAC) en la carpeta de los
-    /// ajustes. Si ya se emite, comparte el codificador de la emisión.
+    /// ajustes, con un codificador propio o, con la calidad «Igual que la
+    /// emisión», con el de la emisión.
     pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
         if !self.inner.running.load(Ordering::Relaxed) {
             bail!(tr("Joelive se está cerrando", "Joelive is closing"));
@@ -1125,7 +1240,9 @@ impl Engine {
             return Ok(path);
         }
         let workers = &self.inner.output_workers;
-        let (path, error) = self.with_session(config, |hub, info, request_keyframe| {
+        let video = if self.is_streaming() { self.inner.video.lock().clone() } else { config.video.clone() };
+        let own = config.output.record_quality.bitrate_kbps(video.width, video.height, video.fps);
+        let (path, error) = self.with_track(config, own, |hub, info, request_keyframe| {
             let headers = hub.headers.lock().clone();
             let recorder = Recorder::start(&config.output.record_dir, copy_info(info), headers, request_keyframe.clone(), workers)?;
             let out = (recorder.path.clone(), recorder.error.clone());
@@ -1141,9 +1258,15 @@ impl Engine {
     }
 
     pub fn stop_record(&self) -> Option<PathBuf> {
-        let hub = self.inner.session.lock().as_ref().map(|s| s.hub.clone());
+        let hubs: Vec<_> = self
+            .inner
+            .session
+            .lock()
+            .as_ref()
+            .map(|s| [&s.record, &s.stream].into_iter().flatten().map(|t| t.hub.clone()).collect())
+            .unwrap_or_default();
         // Al soltar el grabador se cierra su canal: su hilo drena la cola y cierra el MP4.
-        let path = hub.and_then(|h| h.recorder.write().take()).map(|r| r.path);
+        let path = hubs.iter().find_map(|h| h.recorder.write().take()).map(|r| r.path);
         *self.inner.record_started.lock() = None;
         self.end_idle_session();
         path
@@ -1183,13 +1306,24 @@ impl Engine {
         }
         stats.record_error = self.inner.last_record_error.lock().lock().clone();
         if let Some(session) = self.inner.session.lock().as_ref() {
-            stats.frames_encoded = session.encoder.frames_encoded.load(Ordering::Relaxed);
-            let kbps = session.info.video_kbps;
-            stats.bitrates = vec![CanvasBitrate { canvas: Canvas::Main, current: kbps, target: kbps }];
-            if let Some(r) = session.hub.recorder.read().as_ref() {
-                stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+            for track in [&session.stream, &session.record].into_iter().flatten() {
+                if let Some(r) = track.hub.recorder.read().as_ref() {
+                    stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                }
             }
-            if let Some(b) = session.hub.broadcaster.read().as_ref() {
+            if let Some(track) = session.stream.as_ref().or(session.record.as_ref()) {
+                stats.frames_encoded = track.encoder.frames_encoded.load(Ordering::Relaxed);
+            }
+            if let Some(track) = &session.stream {
+                stats.bitrates = vec![CanvasBitrate {
+                    canvas: Canvas::Main,
+                    current: track.encoder.bitrate_kbps(),
+                    target: track.info.video_kbps,
+                }];
+            }
+            if let Some(b) = session.stream.as_ref().map(|t| t.hub.broadcaster.read())
+                && let Some(b) = b.as_ref()
+            {
                 stats.dests = b
                     .statuses()
                     .iter()

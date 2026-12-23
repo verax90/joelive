@@ -13,7 +13,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// En Linux sólo se codifica en H.264 por ahora.
 pub fn hevc_available() -> bool {
@@ -40,12 +40,17 @@ pub struct VideoEncoderConfig {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub keyframe_interval_sec: u32,
+    /// Para grabar: `bitrate_kbps` es el máximo y las escenas quietas gastan
+    /// menos. Emitiendo va constante (CBR), que es lo que piden las plataformas.
+    pub variable: bool,
 }
 
 pub struct VideoEncoder {
     pipeline: gst::Pipeline,
     src: gst_app::AppSrc,
     appsink: gst_app::AppSink,
+    encoder: gst::Element,
+    kbps: AtomicU32,
     keyframe_now: AtomicBool,
     /// Si se atienden las peticiones de keyframe (no con VA-API: ver `push_bgra`).
     forced_keyframes: bool,
@@ -69,11 +74,12 @@ impl VideoEncoder {
         let (w, h, fps) = (config.width, config.height, config.fps.max(1));
         let gop = (fps * config.keyframe_interval_sec.max(1)).max(1);
         let kbps = config.bitrate_kbps.max(100);
+        let rate_control = if config.variable { "vbr" } else { "cbr" };
         let (encoder, label) = if gst::ElementFactory::find("vah264enc").is_some() {
             (
                 format!(
                     "vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! \
-                     vah264enc bitrate={kbps} key-int-max={gop} rate-control=cbr b-frames=0"
+                     vah264enc name=enc bitrate={kbps} key-int-max={gop} rate-control={rate_control} b-frames=0"
                 ),
                 "H.264 VA-API (GPU)",
             )
@@ -82,7 +88,7 @@ impl VideoEncoder {
             (
                 format!(
                     "videoconvert ! video/x-raw,format=NV12 ! \
-                     x264enc bitrate={kbps} key-int-max={gop} bframes=0 tune=zerolatency speed-preset=veryfast"
+                     x264enc name=enc bitrate={kbps} key-int-max={gop} bframes=0 tune=zerolatency speed-preset=veryfast"
                 ),
                 "H.264 x264 (CPU)",
             )
@@ -111,6 +117,8 @@ impl VideoEncoder {
             .by_name("sink")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or_else(|| anyhow!("falta appsink"))?;
+
+        let encoder = pipeline.by_name("enc").ok_or_else(|| anyhow!("falta el codificador"))?;
 
         let frames_encoded = Arc::new(AtomicU64::new(0));
         let counter = frames_encoded.clone();
@@ -161,11 +169,13 @@ impl VideoEncoder {
         );
         watch_errors(&pipeline);
         pipeline.set_state(gst::State::Playing).context("el pipeline de vídeo no arranca")?;
-        log::info!("Codificador: {label} · {w}×{h}@{fps} · {kbps} kbps CBR · GOP {gop}");
+        log::info!("Codificador: {label} · {w}×{h}@{fps} · {kbps} kbps {} · GOP {gop}", rate_control.to_uppercase());
         Ok(Arc::new(Self {
             pipeline,
             src,
             appsink,
+            encoder,
+            kbps: AtomicU32::new(kbps),
             keyframe_now: AtomicBool::new(false),
             forced_keyframes,
             label,
@@ -202,6 +212,18 @@ impl VideoEncoder {
         // En congestión basta el siguiente GOP (como en macOS).
         if need == KeyframeNeed::Now {
             self.keyframe_now.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.kbps.load(Ordering::Relaxed)
+    }
+
+    /// Cambia el bitrate con el codificador en marcha.
+    pub fn set_bitrate(&self, kbps: u32) {
+        let kbps = kbps.max(100);
+        if self.kbps.swap(kbps, Ordering::Relaxed) != kbps {
+            self.encoder.set_property("bitrate", kbps);
         }
     }
 
