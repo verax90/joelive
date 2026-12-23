@@ -1991,9 +1991,16 @@ impl TwitchAccount {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
-    /// Anchos (px) de las columnas del panel inferior, de izquierda a derecha.
+    /// Anchos (px) de los paneles de abajo, en su orden de fábrica (escenas,
+    /// fuentes, mezclador, botonera, destinos y controles) estén donde estén.
     /// Vacío: los anchos por defecto.
     pub dock_columns: Vec<f32>,
+    /// Esos mismos paneles (0 = escenas) tal como se han colocado, de izquierda
+    /// a derecha. Vacío: el orden de fábrica. Se lee con `panel_order`.
+    pub dock_order: Vec<usize>,
+    /// Paneles de abajo escondidos. Sin tocar: sólo Destinos, que también está
+    /// en Ajustes. Se lee con `visible_panels`.
+    pub dock_hidden: Option<Vec<usize>>,
     /// Altura (px) del panel inferior, sin la barra de estado. 0: la de por defecto.
     pub dock_height: f32,
     /// Panel lateral de Twitch (chat e información del stream) visible.
@@ -2016,6 +2023,45 @@ impl UiSettings {
     /// diseñó (allí cada punto ocupa más): por defecto, un 25 % más grande.
     pub const AUTO_SCALE: f32 = 1.25;
     pub const SCALES: [f32; 6] = [0.0, 1.0, 1.15, 1.25, 1.5, 1.75];
+
+    /// El orden de los paneles de abajo, siempre con todos y sin repetir.
+    pub fn panel_order(&self) -> [usize; 6] {
+        let mut order: Vec<usize> = Vec::with_capacity(6);
+        for ix in self.dock_order.iter().copied().chain(0..6) {
+            if ix < 6 && !order.contains(&ix) {
+                order.push(ix);
+            }
+        }
+        std::array::from_fn(|at| order[at])
+    }
+
+    pub fn panel_hidden(&self, panel: usize) -> bool {
+        // Controles se queda siempre: desde ahí se emite y se recuperan los demás.
+        panel != 5 && self.dock_hidden.as_deref().unwrap_or(&[4]).contains(&panel)
+    }
+
+    /// Los paneles que se ven, de izquierda a derecha (siempre alguno).
+    pub fn visible_panels(&self) -> Vec<usize> {
+        self.panel_order().into_iter().filter(|p| !self.panel_hidden(*p)).collect()
+    }
+
+    pub fn toggle_panel(&mut self, panel: usize) {
+        self.dock_hidden = Some((0..6).filter(|p| self.panel_hidden(*p) != (*p == panel)).collect());
+    }
+
+    /// Lleva un panel al hueco `to`; los demás se corren. `false`: ya estaba.
+    pub fn move_panel(&mut self, panel: usize, to: usize) -> bool {
+        let mut order = self.panel_order().to_vec();
+        let Some(from) = order.iter().position(|p| *p == panel) else { return false };
+        let to = to.min(order.len() - 1);
+        if from == to {
+            return false;
+        }
+        order.remove(from);
+        order.insert(to, panel);
+        self.dock_order = if order.is_sorted() { Vec::new() } else { order };
+        true
+    }
 
     pub fn effective_scale(&self) -> f32 {
         if self.ui_scale.is_finite() && self.ui_scale >= 0.5 { self.ui_scale.min(3.0) } else { Self::AUTO_SCALE }
@@ -2460,6 +2506,29 @@ mod tests {
         to.sources[0].kind = SourceKind::Text { text: "x".into(), size: 40.0, rgb: 0 };
         let mid = to.moved_from(&from, 0.5, Canvas::Main);
         assert_eq!(mid.sources.iter().filter(|s| s.name == "cámara").count(), 2);
+    }
+
+    #[test]
+    fn dock_panels_move_and_a_broken_order_is_repaired() {
+        let mut ui = UiSettings::default();
+        assert_eq!(ui.panel_order(), [0, 1, 2, 3, 4, 5]);
+        assert!(ui.move_panel(5, 0));
+        assert_eq!(ui.panel_order(), [5, 0, 1, 2, 3, 4]);
+        assert!(ui.move_panel(0, 3));
+        assert_eq!(ui.panel_order(), [5, 1, 2, 0, 3, 4]);
+        assert!(!ui.move_panel(0, 3));
+        ui.dock_order = vec![4, 4, 99, 1];
+        assert_eq!(ui.panel_order(), [4, 1, 0, 2, 3, 5]);
+        ui.dock_order = vec![1, 0];
+        assert!(ui.move_panel(0, 0));
+        assert!(ui.dock_order.is_empty(), "como de fábrica: nada que guardar");
+
+        assert_eq!(ui.visible_panels(), [0, 1, 2, 3, 5], "Destinos empieza escondido");
+        ui.toggle_panel(4);
+        ui.toggle_panel(0);
+        assert_eq!(ui.visible_panels(), [1, 2, 3, 4, 5]);
+        ui.toggle_panel(5);
+        assert!(ui.visible_panels().contains(&5), "Controles no se puede esconder");
     }
 
     #[test]

@@ -94,6 +94,7 @@ fn copy_and_paste_sources_and_scenes(cx: &mut TestAppContext) {
 fn dock_columns_resize_and_are_remembered(cx: &mut TestAppContext) {
     let mut config = test_config();
     config.ui.dock_columns = vec![260., 300., 300., 300., 300., 220.];
+    config.ui.dock_hidden = Some(vec![]);
     let (handle, shell) = test_support::open_shell(cx, config, Some(size(px(1520.), px(860.))));
     for _ in 0..2 {
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();

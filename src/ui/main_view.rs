@@ -1284,6 +1284,21 @@ impl MainView {
         }
     }
 
+    /// Recoloca, esconde o enseña paneles de abajo.
+    fn change_panels(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut crate::config::UiSettings)) {
+        change(&mut self.config.ui);
+        self.settings_changed(cx);
+    }
+
+    /// Lleva `panel` al sitio de `onto`; los de en medio se corren.
+    fn move_panel(&mut self, panel: DockPanel, onto: DockPanel, cx: &mut Context<Self>) {
+        self.change_panels(cx, |ui| {
+            if let Some(to) = ui.panel_order().iter().position(|p| *p == onto as usize) {
+                ui.move_panel(panel as usize, to);
+            }
+        });
+    }
+
     fn reorder_selected(&mut self, delta: i32, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
         let sources = &mut self.config.active_scene_mut().sources;
@@ -2782,6 +2797,8 @@ struct Dock {
     columns: Entity<ResizableState>,
     /// Cada columna es una vista cacheada propia (ver `DockColumn`).
     panels: [Entity<DockColumn>; 6],
+    /// Los que se ven ahora, de izquierda a derecha (ver `UiSettings::visible_panels`).
+    shown: Vec<usize>,
     meters: Entity<Meters>,
     /// Dónde quedó cada barra de los vúmetros (ver `paint_meter_levels`).
     meter_slots: MeterSlots,
@@ -2823,6 +2840,65 @@ impl DockPanel {
         DockPanel::Destinations,
         DockPanel::Controls,
     ];
+
+    /// En español y en inglés.
+    fn titles(self) -> (&'static str, &'static str) {
+        match self {
+            DockPanel::Scenes => ("Escenas", "Scenes"),
+            DockPanel::Sources => ("Fuentes", "Sources"),
+            DockPanel::Mixer => ("Mezclador de audio", "Audio mixer"),
+            DockPanel::Soundboard => ("Botonera", "Soundboard"),
+            DockPanel::Destinations => ("Destinos", "Destinations"),
+            DockPanel::Controls => ("Controles", "Controls"),
+        }
+    }
+
+    fn title(self) -> &'static str {
+        let (es, en) = self.titles();
+        tr(es, en)
+    }
+}
+
+/// Panel de abajo que se arrastra por su título para recolocarlo.
+#[derive(Clone)]
+struct DraggedPanel(DockPanel);
+
+impl Render for DraggedPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(28.))
+            .px_3()
+            .rounded(theme.radius)
+            .bg(palette::row_selected())
+            .border_1()
+            .border_color(palette::accent())
+            .shadow_md()
+            .opacity(0.92)
+            .text_xs()
+            .font_semibold()
+            .text_color(theme.foreground)
+            .child(self.0.title().to_uppercase())
+    }
+}
+
+/// Qué paneles se ven, y volver a dejarlos como al principio.
+fn panels_menu(mut menu: PopupMenu, main: &WeakEntity<MainView>, cx: &App) -> PopupMenu {
+    let Ok(ui) = main.read_with(cx, |m, _| m.config.ui.clone()) else { return menu };
+    menu = menu.label(tr("Paneles", "Panels"));
+    for panel in DockPanel::ALL.into_iter().filter(|p| *p != DockPanel::Controls) {
+        menu = menu.item(
+            menu_item(main, panel.title(), move |m, _, cx| m.change_panels(cx, |ui| ui.toggle_panel(panel as usize)))
+                .checked(!ui.panel_hidden(panel as usize)),
+        );
+    }
+    menu.separator().item(menu_item(main, tr("Restablecer paneles", "Reset panels"), |m, _, cx| {
+        m.change_panels(cx, |ui| {
+            ui.dock_order.clear();
+            ui.dock_columns.clear();
+            ui.dock_hidden = None;
+        })
+    }))
 }
 
 /// Una columna del panel inferior como vista cacheada propia. Cada una se
@@ -2972,6 +3048,7 @@ impl Render for StatusBar {
 
 /// Una columna del panel inferior. Las fijas conservan su ancho al cambiar el
 /// tamaño de la ventana; las demás se reparten el espacio que queda.
+#[derive(Clone, Copy)]
 struct Column {
     default: Option<f32>,
     min: f32,
@@ -2979,7 +3056,7 @@ struct Column {
     fixed: bool,
 }
 
-/// Escenas, fuentes, mezclador, destinos y controles.
+/// En el orden de `DockPanel`.
 const COLUMNS: [Column; 6] = [
     Column { default: Some(190.), min: 140., max: 420., fixed: true },
     Column { default: None, min: 170., max: f32::MAX, fixed: false },
@@ -2992,14 +3069,31 @@ const COLUMNS: [Column; 6] = [
 /// Separación horizontal entre columnas (la mitad a cada lado de cada una).
 const COLUMN_GAP: f32 = 8.;
 
+/// Las columnas de los paneles que se ven, de izquierda a derecha. Si sólo
+/// quedan de ancho fijo, pasan a repartirse todo el sitio.
+fn shown_columns(shown: &[usize]) -> Vec<Column> {
+    let all_fixed = shown.iter().all(|&ix| COLUMNS[ix].fixed);
+    let relax = |c: Column| if all_fixed { Column { max: f32::MAX, fixed: false, ..c } } else { c };
+    shown.iter().map(|&ix| relax(COLUMNS[ix])).collect()
+}
+
 impl Dock {
     fn new(main: Entity<MainView>, meters: Entity<Meters>, meter_slots: MeterSlots, cx: &mut Context<Self>) -> Self {
         let columns = cx.new(|_| ResizableState::default());
         let dock = cx.weak_entity();
         let panels = DockPanel::ALL.map(|panel| cx.new(|cx| DockColumn::new(dock.clone(), main.clone(), panel, cx)));
+        let shown = main.read(cx).config.ui.visible_panels();
         let _subs = [
-            // Los anchos guardados de las columnas.
-            cx.observe(&main, |_, _, cx| cx.notify()),
+            // Los anchos guardados de las columnas, y cuáles se ven y en qué orden.
+            cx.observe(&main, |this: &mut Self, main, cx| {
+                let shown = main.read(cx).config.ui.visible_panels();
+                if shown != this.shown {
+                    this.shown = shown;
+                    // Los anchos van por posición: se vuelve a empezar desde los guardados.
+                    this.columns.update(cx, |columns, _| columns.clear());
+                }
+                cx.notify();
+            }),
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
@@ -3013,9 +3107,20 @@ impl Dock {
             // Recuerda los anchos al soltar un divisor.
             cx.subscribe(&columns, |this: &mut Self, columns, _: &ResizablePanelEvent, cx| {
                 let sizes: Vec<f32> = columns.read(cx).sizes().iter().map(|w| f32::from(*w).round()).collect();
+                if sizes.len() != this.shown.len() {
+                    return;
+                }
+                let shown = this.shown.clone();
                 this.main.update(cx, |m, cx| {
-                    if sizes.len() == COLUMNS.len() && m.config.ui.dock_columns != sizes {
-                        m.config.ui.dock_columns = sizes;
+                    let mut saved = m.config.ui.dock_columns.clone();
+                    if saved.len() != COLUMNS.len() {
+                        saved = COLUMNS.iter().map(|c| c.default.unwrap_or(220.)).collect();
+                    }
+                    for (ix, size) in shown.into_iter().zip(sizes) {
+                        saved[ix] = size;
+                    }
+                    if m.config.ui.dock_columns != saved {
+                        m.config.ui.dock_columns = saved;
                         m.settings_changed(cx);
                     }
                 });
@@ -3025,6 +3130,7 @@ impl Dock {
             main,
             columns,
             panels,
+            shown,
             meters,
             meter_slots,
             live: (false, false, false),
@@ -3091,18 +3197,14 @@ impl Dock {
 
     /// Anchos con los que arrancan las columnas: los guardados, reajustados a
     /// la ventana actual (las fijas se respetan; las demás, en proporción).
-    fn initial_widths(saved: &[f32], available: f32) -> [Option<f32>; 6] {
-        if saved.len() != COLUMNS.len() || saved.iter().any(|w| !w.is_finite() || *w <= 0.) {
-            return COLUMNS.each_ref().map(|c| c.default);
+    fn initial_widths(saved: &[f32], columns: &[Column], available: f32) -> Vec<Option<f32>> {
+        if saved.len() != columns.len() || saved.iter().any(|w| !w.is_finite() || *w <= 0.) {
+            return columns.iter().map(|c| c.default.filter(|_| c.fixed)).collect();
         }
-        let width = |ix: usize| saved[ix].clamp(COLUMNS[ix].min, COLUMNS[ix].max);
-        let fixed: f32 = (0..COLUMNS.len()).filter(|&ix| COLUMNS[ix].fixed).map(width).sum();
-        let flexible: f32 = (0..COLUMNS.len()).filter(|&ix| !COLUMNS[ix].fixed).map(width).sum();
-        let scale = ((available - fixed) / flexible).max(0.);
-        std::array::from_fn(|ix| {
-            let c = &COLUMNS[ix];
-            Some(if c.fixed { width(ix) } else { (width(ix) * scale).max(c.min) })
-        })
+        let widths: Vec<f32> = saved.iter().zip(columns).map(|(w, c)| w.clamp(c.min, c.max)).collect();
+        let sum = |fixed: bool| widths.iter().zip(columns).filter(|(_, c)| c.fixed == fixed).map(|(w, _)| w).sum::<f32>();
+        let scale = ((available - sum(true)) / sum(false)).max(0.);
+        widths.iter().zip(columns).map(|(w, c)| Some(if c.fixed { *w } else { (w * scale).max(c.min) })).collect()
     }
 }
 
@@ -3121,19 +3223,20 @@ const SCROLLBAR_GUTTER: Pixels = px(18.);
 /// Ancho máximo de cada columna para que quepan todas: en una ventana estrecha
 /// las fijas ceden lo que falta (sin bajar de su mínimo) y las demás no se
 /// salen por la derecha. `widths`: los anchos que tendrían.
-fn column_limits(widths: [f32; 6], available: f32) -> [f32; 6] {
-    let sum = |of: &dyn Fn(usize) -> f32, fixed: bool| (0..COLUMNS.len()).filter(|&ix| COLUMNS[ix].fixed == fixed).map(of).sum::<f32>();
-    let min = |ix: usize| COLUMNS[ix].min;
-    let width = |ix: usize| widths[ix].clamp(COLUMNS[ix].min, COLUMNS[ix].max);
-    let room = available - sum(&min, false);
-    let (wanted, least) = (sum(&width, true), sum(&min, true));
-    std::array::from_fn(|ix| {
-        if !COLUMNS[ix].fixed || wanted <= room {
-            return COLUMNS[ix].max;
+fn column_limits(widths: &[f32], columns: &[Column], available: f32) -> Vec<f32> {
+    let min = |fixed: bool| columns.iter().filter(|c| c.fixed == fixed).map(|c| c.min).sum::<f32>();
+    let width = |w: f32, c: &Column| w.clamp(c.min, c.max);
+    let room = available - min(false);
+    let wanted: f32 = widths.iter().zip(columns).filter(|(_, c)| c.fixed).map(|(w, c)| width(*w, c)).sum();
+    let least = min(true);
+    let limit = |(w, c): (&f32, &Column)| {
+        if !c.fixed || wanted <= room {
+            return c.max;
         }
         let keep = ((room - least) / (wanted - least).max(1.)).clamp(0., 1.);
-        (min(ix) + (width(ix) - min(ix)) * keep).floor()
-    })
+        (c.min + (width(*w, c) - c.min) * keep).floor()
+    };
+    widths.iter().zip(columns).map(limit).collect()
 }
 
 /// Divisor (entre columnas o sobre el panel inferior): una línea fina en
@@ -3164,8 +3267,7 @@ fn divider_handle() -> ResizeHandleRenderer {
     })
 }
 
-fn column(ix: usize, width: Option<f32>, max: f32, content: Div) -> ResizablePanel {
-    let c = &COLUMNS[ix];
+fn column(c: &Column, width: Option<f32>, max: f32, content: Div) -> ResizablePanel {
     resizable_panel()
         .px(px(COLUMN_GAP / 2.))
         .size_range(px(c.min)..px(max))
@@ -3174,37 +3276,78 @@ fn column(ix: usize, width: Option<f32>, max: f32, content: Div) -> ResizablePan
         .child(content.flex_1())
 }
 
-/// `title` y `title_en`: el título en español y en inglés. El selector de los
-/// tests usa siempre el español.
-fn panel(
-    title: &'static str,
-    title_en: &'static str,
-    actions: impl IntoElement,
-    body: impl IntoElement,
-    cx: &App,
-) -> Div {
+/// La línea bajo el botón de emitir, y si es un aviso. `live`: cuántos destinos
+/// están en vivo y cuántos hay en marcha.
+fn stream_targets(live: Option<(usize, usize)>, active: usize) -> (String, bool) {
+    match (live, active) {
+        (Some((on_air, all)), _) if on_air == all && all > 0 => match all {
+            1 => (tr("En vivo en 1 destino", "Live on 1 destination").to_string(), false),
+            n => (trf!("En vivo en {n} destinos", "Live on {n} destinations"), false),
+        },
+        (Some((on_air, all)), _) if all > 0 => (trf!("En vivo en {on_air} de {all} destinos", "Live on {on_air} of {all} destinations"), true),
+        (_, 0) => (tr("Ningún destino activo", "No active destinations").to_string(), true),
+        (_, 1) => (tr("Emitirás a 1 destino", "You'll stream to 1 destination").to_string(), false),
+        (_, n) => (trf!("Emitirás a {n} destinos a la vez", "You'll stream to {n} destinations at once"), false),
+    }
+}
+
+/// El marco de un panel de abajo: su título, por el que se arrastra para
+/// recolocarlo, sus botones y el contenido.
+fn panel(kind: DockPanel, main: &Entity<MainView>, actions: impl IntoElement, body: impl IntoElement, cx: &App) -> Div {
     let theme = cx.theme();
+    let weak = main.downgrade();
     v_flex()
-        // El selector sólo existe para comprobar en los tests que ocupa toda su columna.
-        .debug_selector(move || format!("panel-{title}"))
+        // Los selectores sólo existen para los tests; usan siempre el título en español.
+        .debug_selector(move || format!("panel-{}", kind.titles().0))
         .h_full()
         .min_w_0()
         .overflow_hidden()
+        .rounded(theme.radius)
+        .drag_over::<DraggedPanel>(move |style, dragged, _, _| {
+            if dragged.0 == kind { style } else { style.bg(palette::accent().opacity(0.14)) }
+        })
+        .on_drop(on(main, move |m, dragged: &DraggedPanel, _, cx| m.move_panel(dragged.0, kind, cx)))
         .child(
             h_flex()
                 .flex_none()
                 .h(px(28.))
-                .pl_3()
                 .pr_1()
-                .justify_between()
                 .child(
-                    div()
+                    h_flex()
+                        .id(("panel-title", kind as usize))
+                        .debug_selector(move || format!("panel-title-{}", kind.titles().0))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .pl_3()
+                        .cursor_grab()
                         .text_xs()
                         .font_semibold()
                         .text_color(theme.muted_foreground)
-                        .child(tr(title, title_en).to_uppercase()),
+                        .hover(|s| s.text_color(theme.foreground))
+                        .on_drag(DraggedPanel(kind), |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                        .child(div().min_w_0().truncate().child(kind.title().to_uppercase()))
+                        .context_menu(move |menu, _, cx| {
+                            let shown = weak.read_with(cx, |m, _| m.config.ui.visible_panels()).unwrap_or_default();
+                            let at = shown.iter().position(|p| *p == kind as usize).unwrap_or(0);
+                            let left = at.checked_sub(1).map(|at| DockPanel::ALL[shown[at]]);
+                            let right = shown.get(at + 1).map(|p| DockPanel::ALL[*p]);
+                            let step = |label, onto: Option<DockPanel>| {
+                                menu_item(&weak, label, move |m, _, cx| {
+                                    if let Some(onto) = onto {
+                                        m.move_panel(kind, onto, cx);
+                                    }
+                                })
+                                .disabled(onto.is_none())
+                            };
+                            let menu = menu
+                                .item(step(tr("Mover a la izquierda", "Move left"), left))
+                                .item(step(tr("Mover a la derecha", "Move right"), right))
+                                .separator();
+                            panels_menu(menu, &weak, cx)
+                        }),
                 )
-                .child(actions),
+                .child(div().flex_none().child(actions)),
         )
         .child(div().flex_1().min_h_0().child(body))
 }
@@ -3477,7 +3620,7 @@ impl Dock {
                     .item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
             }
         });
-        panel("Escenas", "Scenes", actions, body, cx)
+        panel(DockPanel::Scenes, &self.main, actions, body, cx)
     }
 
     fn sources_panel(&self, m: &MainView, cx: &App) -> Div {
@@ -3644,7 +3787,7 @@ impl Dock {
             let weak = main.downgrade();
             move |menu, _, _| menu.item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
         });
-        panel("Fuentes", "Sources", actions, body, cx)
+        panel(DockPanel::Sources, &self.main, actions, body, cx)
     }
 
     /// Tramos de la escala de color de `meters::segments` hasta `db`, con opacidad `alpha`.
@@ -3874,7 +4017,7 @@ impl Dock {
                     .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Salida (máster)", "Output (master)")))
                     .child(self.meter(4, true, cx)),
             );
-        panel("Mezclador de audio", "Audio mixer", div(), body, cx)
+        panel(DockPanel::Mixer, &self.main, div(), body, cx)
     }
 
     fn destination_row(&self, ix: usize, dest: &Destination, m: &MainView, cx: &App) -> Stateful<Div> {
@@ -4081,24 +4224,26 @@ impl Dock {
             });
             v_flex().size_full().child(div().size_full().px_3().py_1().overflow_y_scrollbar().child(h_flex().flex_wrap().gap_1p5().children(buttons)))
         };
-        panel("Botonera", "Soundboard", actions, body, cx)
+        panel(DockPanel::Soundboard, &self.main, actions, body, cx)
+    }
+
+    fn pages_button(&self, m: &MainView, cx: &App) -> Button {
+        tool("dest-pages", lucide("globe"), tr("Abrir las páginas de los destinos activos", "Open the pages of the active destinations"))
+            .disabled(m.live_pages(cx).is_empty())
+            .on_click(on(&self.main, |m, _: &ClickEvent, window, cx| m.open_live_pages(window, cx)))
     }
 
     fn destinations_panel(&self, m: &MainView, cx: &App) -> Div {
         let main = &self.main;
         let actions = h_flex()
-            .child(
-                tool("dest-pages", lucide("globe"), tr("Abrir las páginas de los destinos activos", "Open the pages of the active destinations"))
-                    .disabled(m.live_pages(cx).is_empty())
-                    .on_click(on(main, |m, _: &ClickEvent, window, cx| m.open_live_pages(window, cx))),
-            )
+            .child(self.pages_button(m, cx))
             .child(
                 tool("dest-config", IconName::Settings2, tr("Configurar destinos", "Set up destinations"))
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
             );
         let rows: Vec<_> =
             m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
-        panel("Destinos", "Destinations", actions, v_flex().size_full().p_1().pr(SCROLLBAR_GUTTER).overflow_y_scrollbar().children(rows), cx)
+        panel(DockPanel::Destinations, &self.main, actions, v_flex().size_full().p_1().pr(SCROLLBAR_GUTTER).overflow_y_scrollbar().children(rows), cx)
     }
 
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.
@@ -4130,6 +4275,9 @@ impl Dock {
         let streaming = m.stats.streaming;
         let recording = m.stats.recording;
         let active = m.config.destinations.iter().filter(|d| d.enabled && d.is_configured()).count();
+        let on_air = m.stats.dests.iter().filter(|d| d.state == Some(DestState::Live)).count();
+        let sending = m.stats.dests.iter().filter(|d| d.state.is_some()).count();
+        let (targets, targets_warn) = stream_targets(streaming.then_some((on_air, sending)), active);
         let stream = hold_button(
             "toggle-stream",
             if streaming { Icon::new(IconName::Square) } else { AppIcon::Radio.icon() },
@@ -4195,17 +4343,25 @@ impl Dock {
             // El selector sólo existe para localizar el botón en los tests de clic.
             .child(div().w_full().debug_selector(|| "toggle-stream".into()).child(stream))
             .child(
-                div()
+                // Dónde se emite; al pulsarlo se elige en Ajustes.
+                h_flex()
+                    .id("stream-targets")
+                    .debug_selector(|| "stream-targets".into())
                     .w_full()
+                    .justify_center()
                     .text_center()
+                    .py(px(2.))
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette::row_hover()))
                     .text_xs()
-                    .text_color(if self.hold_hint || active == 0 { palette::warn() } else { theme.muted_foreground })
-                    .child(match active {
+                    .text_color(if self.hold_hint || targets_warn { palette::warn() } else { theme.muted_foreground })
+                    .tooltip(|window, cx| Tooltip::new(tr("Elegir dónde emites", "Choose where you stream")).build(window, cx))
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx)))
+                    .child(match () {
                         _ if self.hold_hint && streaming => tr("Mantén pulsado para detener", "Hold to stop").to_string(),
                         _ if self.hold_hint => tr("Mantén pulsado para iniciar", "Hold to start").to_string(),
-                        0 => tr("Ningún destino activo", "No active destinations").to_string(),
-                        1 => tr("Emitirás a 1 destino", "You'll stream to 1 destination").to_string(),
-                        n => trf!("Emitirás a {n} destinos a la vez", "You'll stream to {n} destinations at once"),
+                        _ => targets,
                     }),
             )
             .when(streaming, |body| {
@@ -4248,7 +4404,15 @@ impl Dock {
             )
             // Si la columna es demasiado estrecha y el texto ocupa más líneas, se desplaza en vez de recortarse.
             .overflow_y_scrollbar();
-        panel("Controles", "Controls", div(), body, cx)
+        let weak = main.downgrade();
+        let actions = h_flex()
+            // Si Destinos está escondido, su botón de abrir las páginas pasa aquí.
+            .when(m.config.ui.panel_hidden(DockPanel::Destinations as usize), |row| row.child(self.pages_button(m, cx)))
+            .child(
+                tool("panels", lucide("columns-3"), tr("Mostrar u ocultar paneles", "Show or hide panels"))
+                    .dropdown_menu(move |menu, _, cx| panels_menu(menu, &weak, cx)),
+            );
+        panel(DockPanel::Controls, main, actions, body, cx)
     }
 
 }
@@ -4528,15 +4692,17 @@ impl Render for Dock {
         let cx: &App = cx;
         // Sólo cuentan hasta que la columna tiene tamaño propio (primer frame).
         let available = f32::from(content_size(window).width) - COLUMN_GAP;
-        let widths = Self::initial_widths(&m.config.ui.dock_columns, available);
+        let shown = &self.shown;
+        let columns = shown_columns(shown);
+        let saved: Vec<f32> = shown.iter().filter_map(|&ix| m.config.ui.dock_columns.get(ix).copied()).collect();
+        let widths = Self::initial_widths(&saved, &columns, available);
         let sizes = self.columns.read(cx).sizes();
-        let limits = column_limits(
-            std::array::from_fn(|ix| match sizes.get(ix) {
-                Some(size) if sizes.len() == COLUMNS.len() => f32::from(*size),
-                _ => widths[ix].or(COLUMNS[ix].default).unwrap_or(COLUMNS[ix].min),
-            }),
-            available,
-        );
+        let current: Vec<f32> = if sizes.len() == columns.len() {
+            sizes.iter().map(|w| f32::from(*w)).collect()
+        } else {
+            widths.iter().zip(&columns).map(|(w, c)| w.or(c.default).unwrap_or(c.min)).collect()
+        };
+        let limits = column_limits(&current, &columns, available);
         v_flex().size_full().child(
             div()
                 .flex_1()
@@ -4550,9 +4716,9 @@ impl Render for Dock {
                     h_resizable("dock-columns")
                         .with_state(&self.columns)
                         .with_handle_appearance(divider_handle())
-                        .children(self.panels.iter().enumerate().map(|(ix, panel)| {
-                            let view = AnyView::from(panel.clone()).cached(StyleRefinement::default().size_full());
-                            column(ix, widths[ix], limits[ix], v_flex().size_full().child(view))
+                        .children(shown.iter().enumerate().map(|(at, &ix)| {
+                            let view = AnyView::from(self.panels[ix].clone()).cached(StyleRefinement::default().size_full());
+                            column(&columns[at], widths[at], limits[at], v_flex().size_full().child(view))
                         })),
                 ),
         )

@@ -80,7 +80,9 @@ fn quit_while_idle_closes_without_prompting(cx: &mut TestAppContext) {
 /// la app repinta las dos.
 #[gpui_kit::test]
 fn dock_repaints_only_what_changes(cx: &mut TestAppContext) {
-    let (handle, shell) = open_shell(cx, test_config());
+    let mut config = test_config();
+    config.ui.dock_hidden = Some(vec![]);
+    let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     // Sin `refresh`: un frame normal reutiliza lo que no está sucio.
     let draw = drawer(handle);
@@ -123,6 +125,7 @@ fn live_tick_only_rebuilds_the_live_stats(cx: &mut TestAppContext) {
     dest.server = "rtmp://127.0.0.1:9/live".into();
     dest.key = "test".into();
     dest.enabled = true;
+    config.ui.dock_hidden = Some(vec![]);
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     let draw = drawer(handle);
@@ -608,15 +611,63 @@ fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
         f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).size.width)
     };
     // Cada panel ocupa su columna menos 4 + 4 px de separación.
-    for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Botonera", "Destinos", "Controles"].into_iter().enumerate() {
+    for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Botonera", "Controles"].into_iter().enumerate() {
         let selector: &'static str = Box::leak(format!("panel-{title}").into_boxed_str());
         assert_eq!(width(&mut cx, selector), sizes[ix] - 8., "{title}: {sizes:?}");
     }
     // Controles: además, 12 + 12 de margen.
-    assert_eq!(width(&mut cx, "toggle-stream"), sizes[5] - 32., "{sizes:?}");
+    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 32., "{sizes:?}");
     assert!(width(&mut cx, "mixer-mic-device") <= sizes[2] - 32., "{sizes:?}");
     let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
     assert_eq!(width(&mut cx, "status-bar"), window_width);
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// Arrastrar un panel por su título lo lleva al sitio de otro con su ancho, y
+/// los escondidos no ocupan nada.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn dock_panels_can_be_dragged_and_hidden(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px};
+    let mut config = test_config();
+    config.ui.dock_columns = vec![200., 260., 300., 180., 200., 240.];
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let settle = |cx: &mut VisualTestContext| {
+        for _ in 0..3 {
+            cx.update(|window, cx| frame(window, cx));
+        }
+    };
+    settle(&mut cx);
+    assert!(cx.debug_bounds("panel-Destinos").is_none(), "Destinos empieza escondido");
+    let scenes_width = cx.debug_bounds("panel-Escenas").unwrap().size.width;
+
+    let from = cx.debug_bounds("panel-title-Escenas").unwrap().center();
+    let to = cx.debug_bounds("panel-Mezclador de audio").unwrap().center();
+    let none = Modifiers::default();
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(point(from.x + px(12.), from.y), Some(MouseButton::Left), none);
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    settle(&mut cx);
+    main.read_with(&cx, |m, _| assert_eq!(m.config.ui.visible_panels(), [1, 2, 0, 3, 5]));
+    let left = |cx: &mut VisualTestContext, name: &'static str| cx.debug_bounds(name).unwrap().left();
+    let at = ["panel-Fuentes", "panel-Mezclador de audio", "panel-Escenas", "panel-Botonera", "panel-Controles"].map(|p| left(&mut cx, p));
+    assert!(at.is_sorted(), "{at:?}");
+    let moved = cx.debug_bounds("panel-Escenas").unwrap().size.width;
+    assert!((moved - scenes_width).abs() <= px(1.), "Escenas medía {scenes_width:?} y ahora {moved:?}");
+
+    // Sólo quedan los de ancho fijo: se reparten todo el sitio.
+    main.update(&mut cx, |m, cx| {
+        m.config.ui.dock_hidden = Some(vec![1, 2, 3, 4]);
+        cx.notify();
+    });
+    settle(&mut cx);
+    assert!(cx.debug_bounds("panel-Fuentes").is_none());
+    let window_width = cx.update(|window, _| window.viewport_size().width);
+    let right = cx.debug_bounds("panel-Controles").unwrap().right();
+    assert!(window_width - right <= px(9.5), "hueco a la derecha: {right:?} de {window_width:?}");
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
@@ -628,6 +679,7 @@ fn dock_fits_the_smallest_window(cx: &mut TestAppContext) {
     for saved in [vec![], vec![420., 200., 240., 180., 200., 360.]] {
         let mut config = test_config();
         config.ui.dock_columns = saved.clone();
+        config.ui.dock_hidden = Some(vec![]);
         // Se abre a su tamaño de siempre y luego se encoge.
         let (handle, shell) = test_support::open_shell(cx, config, Some(gpui_kit::size(gpui_kit::px(1320.), gpui_kit::px(860.))));
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
