@@ -59,5 +59,8 @@ pub fn menu_button(main: &Entity<MainView>, current: String) -> impl IntoElement
                 .separator()
                 .item(item(tr("Exportar a un archivo…", "Export to a file…"), |m, window, cx| m.export_profile(window, cx)))
                 .item(item(tr("Importar de un archivo…", "Import from a file…"), |m, window, cx| m.import_profile(window, cx)))
+                .separator()
+                .item(item(tr("Subir a mi cuenta de Google", "Upload to my Google account"), |m, window, cx| m.upload_profile(window, cx)))
+                .item(item(tr("Traer de mi cuenta de Google", "Bring from my Google account"), |m, window, cx| m.download_profiles(window, cx)))
         })
 }

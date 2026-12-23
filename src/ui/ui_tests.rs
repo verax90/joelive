@@ -1164,6 +1164,38 @@ fn scene_templates_are_added_and_opened(cx: &mut TestAppContext) {
 /// Cada perfil guarda sus escenas y su calidad; los destinos son de la app.
 #[cfg(target_os = "linux")]
 #[gpui_kit::test]
+fn profiles_from_the_account_replace_the_local_ones(cx: &mut TestAppContext) {
+    use gpui_kit::VisualTestContext;
+    let (handle, main) = open(cx);
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| {
+        main.update(cx, |m, cx| {
+            let first = m.profile_name();
+            let record_dir = m.config.output.record_dir.clone();
+            let mut mine = crate::profiles::Profile::of(&m.config);
+            mine.output.video_bitrate_kbps = 7777;
+            mine.output.record_dir = "/de/otro/equipo".into();
+            mine.audio.mic_device = Some("micro-de-otro-equipo".into());
+            let mut other = mine.clone();
+            other.output.video_bitrate_kbps = 3333;
+
+            let count = m.receive_profiles(vec![(first.clone(), mine), ("Charla".into(), other)], window, cx).unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(m.profile_name(), first, "sigue en el perfil que tenía abierto");
+            assert_eq!(m.config.output.video_bitrate_kbps, 7777, "con lo que venía de la cuenta");
+            assert_eq!(m.config.output.record_dir, record_dir, "la carpeta de grabación es de cada equipo");
+            assert_eq!(m.config.audio.mic_device, None);
+            assert!(m.profile_names().contains(&"Charla".to_string()));
+            assert_eq!(crate::profiles::load("Charla").unwrap().output.video_bitrate_kbps, 3333);
+
+            // Sin cuenta conectada no hay nada que subir ni traer: avisa y no rompe.
+            m.upload_profile(window, cx);
+            m.download_profiles(window, cx);
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn profiles_keep_their_own_scenes_and_settings(cx: &mut TestAppContext) {
     use gpui_kit::VisualTestContext;
     let (handle, main) = open(cx);

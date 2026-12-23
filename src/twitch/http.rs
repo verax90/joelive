@@ -14,6 +14,8 @@ const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// La cabecera `Location`, si venía (redirecciones no seguidas, subidas por partes).
+    pub location: Option<String>,
 }
 
 impl Response {
@@ -155,10 +157,17 @@ pub enum Body<'a> {
     None,
     Form(String),
     Json(&'a serde_json::Value),
+    /// Bytes tal cual, con su tipo de contenido.
+    Bytes(&'a str, &'a [u8]),
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
     fetch(method, url, headers, body, MAX_RESPONSE, &mut |_, _| {})
+}
+
+/// Como `request`, para respuestas de hasta `max` bytes.
+pub fn request_max(method: &str, url: &str, headers: &[(&str, &str)], body: Body, max: usize) -> Result<Response> {
+    fetch(method, url, headers, body, max, &mut |_, _| {})
 }
 
 /// Descarga grande (p. ej. una versión nueva de la app) de hasta `max` bytes.
@@ -184,6 +193,7 @@ fn fetch(
         Body::None => (None, Vec::new()),
         Body::Form(text) => (Some("application/x-www-form-urlencoded"), text.into_bytes()),
         Body::Json(value) => (Some("application/json"), serde_json::to_vec(value)?),
+        Body::Bytes(kind, bytes) => (Some(kind), bytes.to_vec()),
     };
     let origin_host = split_url(url)?.0.to_string();
     let mut current_url = url.to_string();
@@ -262,7 +272,7 @@ fn fetch(
             };
             continue;
         }
-        return Ok(resp);
+        return Ok(Response { location, ..resp });
     }
     bail!("{}", tr("Demasiadas redirecciones HTTP", "Too many HTTP redirects"))
 }
@@ -304,13 +314,13 @@ fn finish_response(head: &Head, buf: &[u8], max: usize) -> Result<Option<Respons
     let rest = &buf[head.body_start..];
     // 1xx, 204 y 304 no llevan cuerpo.
     if head.status == 204 || head.status == 304 || (100..200).contains(&head.status) {
-        return Ok(Some(Response { status: head.status, body: Vec::new() }));
+        return Ok(Some(Response { status: head.status, body: Vec::new(), location: None }));
     }
     if head.chunked {
-        return Ok(decode_chunked(rest, max)?.map(|body| Response { status: head.status, body }));
+        return Ok(decode_chunked(rest, max)?.map(|body| Response { status: head.status, body, location: None }));
     }
     match head.content_length {
-        Some(len) if rest.len() >= len => Ok(Some(Response { status: head.status, body: rest[..len].to_vec() })),
+        Some(len) if rest.len() >= len => Ok(Some(Response { status: head.status, body: rest[..len].to_vec(), location: None })),
         _ => Ok(None),
     }
 }
@@ -333,7 +343,7 @@ fn parse_response_eof(buf: &[u8], max: usize) -> Result<Response> {
     if buf.len() - head.body_start > max {
         bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
     }
-    Ok(Response { status: head.status, body: buf[head.body_start..].to_vec() })
+    Ok(Response { status: head.status, body: buf[head.body_start..].to_vec(), location: None })
 }
 
 /// Decodifica `Transfer-Encoding: chunked`; `Ok(None)` si falta el último trozo.
@@ -431,7 +441,7 @@ mod tests {
 
     #[test]
     fn error_messages() {
-        let r = Response { status: 400, body: br#"{"status":400,"message":"authorization_pending"}"#.to_vec() };
+        let r = Response { status: 400, body: br#"{"status":400,"message":"authorization_pending"}"#.to_vec(), location: None };
         assert_eq!(r.error_message(), "authorization_pending");
     }
 }

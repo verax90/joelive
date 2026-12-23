@@ -67,6 +67,12 @@ impl YouTube {
         }
     }
 
+    /// La sesión de Google abierta, para guardar perfiles en su Drive.
+    #[cfg(target_os = "linux")]
+    pub fn google(&self) -> Option<Arc<api::Client>> {
+        self.client.clone().filter(|_| !self.expired)
+    }
+
     pub fn is_live(&self) -> bool {
         matches!(self.status, Status::Live { .. }) && !self.expired
     }

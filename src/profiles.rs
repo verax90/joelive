@@ -93,6 +93,11 @@ fn file(name: &str) -> PathBuf {
     dir().join(format!("{}.json", slug(name)))
 }
 
+/// El nombre de archivo de un perfil en la cuenta: el mismo en todos los equipos.
+pub fn cloud_name(name: &str) -> String {
+    format!("{}.joelive", slug(name))
+}
+
 /// El nombre, limpio, si vale y no está en `taken`.
 pub fn check_name(name: &str, taken: &[String]) -> Result<String> {
     let name = name.trim();

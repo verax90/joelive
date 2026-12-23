@@ -1883,6 +1883,150 @@ impl MainView {
         .detach();
     }
 
+    /// La cuenta de Google conectada, o un aviso de cómo conectarla.
+    #[cfg(target_os = "linux")]
+    fn google_for_sync(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<std::sync::Arc<crate::youtube::api::Client>> {
+        let client = self.youtube.read(cx).google();
+        if client.is_none() {
+            window.push_notification(
+                Notification::warning(tr(
+                    "Conecta tu cuenta en Ajustes › Emisión › YouTube. Los perfiles se guardan en una carpeta de Joelive en tu Google Drive.",
+                    "Connect your account in Settings › Stream › YouTube. Profiles are kept in a Joelive folder in your Google Drive.",
+                ))
+                .title(tr("Falta conectar la cuenta de Google", "No Google account connected")),
+                cx,
+            );
+        }
+        client
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_failed(error: anyhow::Error, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::youtube::drive;
+        let text = if drive::needs_permission(&error) {
+            tr(
+                "A la sesión le falta el permiso de Drive: desconecta YouTube en Ajustes › Emisión y vuelve a conectarlo.",
+                "The session lacks the Drive permission: disconnect YouTube in Settings › Stream and connect it again.",
+            )
+            .to_string()
+        } else if drive::api_disabled(&error) {
+            tr(
+                "Activa la «Google Drive API» en el proyecto de Google Cloud de tu cliente.",
+                "Enable the “Google Drive API” in the Google Cloud project of your client.",
+            )
+            .to_string()
+        } else {
+            format!("{error:#}")
+        };
+        window.push_notification(Notification::error(text).title(tr("Perfiles en tu cuenta", "Profiles in your account")), cx);
+    }
+
+    /// Sube el perfil abierto, con sus archivos y sin claves, al Drive de la cuenta.
+    #[cfg(target_os = "linux")]
+    pub fn upload_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.google_for_sync(window, cx) else { return };
+        let (name, profile) = (self.profile_name(), crate::profiles::Profile::of(&self.config));
+        cx.spawn_in(window, async move |this, cx| {
+            let shown = name.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let file = std::env::temp_dir().join(format!("joelive-{}-{}.joelive", std::process::id(), crate::profiles::slug(&name)));
+                    let sent = crate::profiles::export(&name, &profile, &file)
+                        .and_then(|()| Ok(std::fs::read(&file)?))
+                        .and_then(|bytes| client.drive_put(&crate::profiles::cloud_name(&name), &bytes));
+                    let _ = std::fs::remove_file(&file);
+                    sent
+                })
+                .await;
+            this.update_in(cx, |_, window, cx| match result {
+                Ok(()) => window.push_notification(
+                    Notification::success(tr(
+                        "En el otro equipo: menú de perfiles › Traer de mi cuenta.",
+                        "On the other computer: profiles menu › Bring from my account.",
+                    ))
+                    .title(trf!("Perfil «{shown}» subido (sin claves)", "Profile “{shown}” uploaded (no keys)")),
+                    cx,
+                ),
+                Err(error) => Self::sync_failed(error, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Trae los perfiles guardados en la cuenta. Los que ya existen aquí con el
+    /// mismo nombre se sustituyen por los de la cuenta.
+    #[cfg(target_os = "linux")]
+    pub fn download_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles_free(window, cx) {
+            return;
+        }
+        let Some(client) = self.google_for_sync(window, cx) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let media = crate::profiles::media_dir();
+                    let mut found = Vec::new();
+                    for file in client.drive_files()?.into_iter().filter(|f| f.name.ends_with(".joelive")) {
+                        let local = std::env::temp_dir().join(format!("joelive-{}-{}", std::process::id(), crate::profiles::slug(&file.name)));
+                        std::fs::write(&local, client.drive_get(&file.id)?)?;
+                        let read = crate::profiles::import(&local, &media);
+                        let _ = std::fs::remove_file(&local);
+                        found.push(read?);
+                    }
+                    anyhow::Ok(found)
+                })
+                .await;
+            this.update_in(cx, |m, window, cx| match result.and_then(|found| m.receive_profiles(found, window, cx)) {
+                Ok(0) => window.push_notification(
+                    Notification::info(tr(
+                        "Sube antes uno desde el otro equipo: menú de perfiles › Subir a mi cuenta.",
+                        "Upload one first from the other computer: profiles menu › Upload to my account.",
+                    ))
+                    .title(tr("No hay perfiles en tu cuenta", "There are no profiles in your account")),
+                    cx,
+                ),
+                Ok(count) => window.push_notification(
+                    Notification::success(tr(
+                        "Elige aquí la cámara, el micrófono y la pantalla: cambian de un equipo a otro.",
+                        "Choose the camera, microphone and screen here: they differ from one computer to another.",
+                    ))
+                    .title(trf!("Perfiles traídos de tu cuenta: {count}", "Profiles brought from your account: {count}")),
+                    cx,
+                ),
+                Err(error) => Self::sync_failed(error, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Guarda los perfiles que llegan de la cuenta con su nombre; el abierto se
+    /// vuelve a abrir con lo nuevo. Devuelve cuántos eran.
+    #[cfg(target_os = "linux")]
+    pub fn receive_profiles(
+        &mut self, found: Vec<(String, crate::profiles::Profile)>, window: &mut Window, cx: &mut Context<Self>,
+    ) -> anyhow::Result<usize> {
+        if self.is_live() {
+            anyhow::bail!(tr("Detén antes la emisión y la grabación.", "Stop the stream and the recording first."));
+        }
+        let count = found.len();
+        for (name, mut profile) in found {
+            let name = crate::profiles::check_name(&name, &[]).unwrap_or_else(|_| tr("Importado", "Imported").to_string());
+            // Lo que es de cada equipo: dónde se graba y qué micrófono hay.
+            profile.output.record_dir = self.config.output.record_dir.clone();
+            profile.audio.mic_device = None;
+            crate::profiles::save(&name, &profile)?;
+            if name == self.profile_name() {
+                self.open_profile(name, profile, window, cx);
+            }
+        }
+        cx.notify();
+        Ok(count)
+    }
+
     /// Guarda un perfil que viene de otro equipo y lo abre. Devuelve el nombre que le queda.
     #[cfg(target_os = "linux")]
     pub fn adopt_profile(

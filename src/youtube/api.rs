@@ -18,6 +18,11 @@ const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
 const API: &str = "https://www.googleapis.com/youtube/v3";
 /// Gestionar la cuenta de YouTube: emisiones, claves y chat.
+/// YouTube, y la carpeta oculta de la app en Drive (sólo sus propios archivos)
+/// para llevar los perfiles de un equipo a otro.
+#[cfg(target_os = "linux")]
+pub const SCOPE: &str = "https://www.googleapis.com/auth/youtube https://www.googleapis.com/auth/drive.appdata";
+#[cfg(not(target_os = "linux"))]
 pub const SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 
 #[derive(Debug)]
@@ -402,10 +407,16 @@ impl Client {
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let url = format!("{API}{path}");
-        let send = |token: &str| {
+        let resp = self.authorized(&|token| {
             let auth = format!("Bearer {token}");
             http::request(method, &url, &[("Authorization", &auth)], body.map_or(Body::None, Body::Json))
-        };
+        })?;
+        if resp.body.is_empty() { Ok(Value::Null) } else { resp.json() }
+    }
+
+    /// Hace una petición con el token de acceso; si ha caducado, lo renueva y
+    /// la repite. Devuelve la respuesta sólo si fue bien.
+    pub(crate) fn authorized(&self, send: &dyn Fn(&str) -> Result<http::Response>) -> Result<http::Response> {
         let (token, generation) = self.oauth.access_token();
         let mut resp = send(&token)?;
         if resp.status == 401 {
@@ -418,7 +429,7 @@ impl Client {
         if !resp.ok() {
             return Err(api_error(&resp).into());
         }
-        if resp.body.is_empty() { Ok(Value::Null) } else { resp.json() }
+        Ok(resp)
     }
 
     pub fn channel(&self) -> Result<Channel> {
@@ -546,6 +557,7 @@ mod tests {
         let resp = Response {
             status: 403,
             body: br#"{"error":{"code":403,"message":"The live chat is no longer live.","errors":[{"reason":"liveChatEnded"}]}}"#.to_vec(),
+            location: None,
         };
         let e = api_error(&resp);
         assert_eq!((e.reason.as_str(), e.status), ("liveChatEnded", 403));

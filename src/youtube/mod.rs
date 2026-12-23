@@ -3,6 +3,8 @@
 
 pub mod api;
 pub mod chat;
+#[cfg(target_os = "linux")]
+pub mod drive;
 pub mod emojis;
 pub mod pkce;
 
