@@ -1688,6 +1688,247 @@ impl MainView {
         cx.notify();
     }
 
+    // ----- perfiles -----
+
+    #[cfg(target_os = "linux")]
+    pub fn profile_name(&self) -> String {
+        if self.config.profile.is_empty() { tr("Principal", "Main").into() } else { self.config.profile.clone() }
+    }
+
+    /// Todos los perfiles: los guardados y el abierto.
+    #[cfg(target_os = "linux")]
+    pub fn profile_names(&self) -> Vec<String> {
+        let (mut names, current) = (crate::profiles::names(), self.profile_name());
+        if !names.contains(&current) {
+            names.push(current);
+            names.sort_by_key(|name| name.to_lowercase());
+        }
+        names
+    }
+
+    #[cfg(target_os = "linux")]
+    fn profile_failed(error: anyhow::Error, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(Notification::error(format!("{error:#}")).title(tr("Perfiles", "Profiles")), cx);
+    }
+
+    /// Cambiar de perfil cambia el lienzo y la calidad: no con algo en marcha.
+    #[cfg(target_os = "linux")]
+    fn profiles_free(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_live() {
+            window.push_notification(
+                Notification::warning(tr(
+                    "Detén antes la emisión y la grabación.",
+                    "Stop the stream and the recording first.",
+                ))
+                .title(tr("Ahora no se puede cambiar de perfil", "The profile can't be changed now")),
+                cx,
+            );
+        }
+        !self.is_live()
+    }
+
+    /// Guarda el perfil abierto en su archivo.
+    #[cfg(target_os = "linux")]
+    fn keep_profile(&self) -> anyhow::Result<()> {
+        crate::profiles::save(&self.profile_name(), &crate::profiles::Profile::of(&self.config))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn switch_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if name == self.profile_name() || !self.profiles_free(window, cx) {
+            return;
+        }
+        match self.keep_profile().and_then(|()| crate::profiles::load(name)) {
+            Ok(profile) => self.open_profile(name.to_string(), profile, window, cx),
+            Err(error) => Self::profile_failed(error, window, cx),
+        }
+    }
+
+    /// Otro perfil igual que el abierto, y pasa a él.
+    #[cfg(target_os = "linux")]
+    pub fn new_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles_free(window, cx) {
+            return;
+        }
+        let profile = crate::profiles::Profile::of(&self.config);
+        let created = crate::profiles::check_name(&name, &self.profile_names()).and_then(|name| {
+            self.keep_profile()?;
+            crate::profiles::save(&name, &profile)?;
+            Ok(name)
+        });
+        match created {
+            Ok(name) => self.open_profile(name, profile, window, cx),
+            Err(error) => Self::profile_failed(error, window, cx),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn rename_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.profile_name();
+        let others: Vec<String> = self.profile_names().into_iter().filter(|other| *other != current).collect();
+        let renamed = crate::profiles::check_name(&name, &others).and_then(|name| {
+            crate::profiles::save(&name, &crate::profiles::Profile::of(&self.config))?;
+            Ok(name)
+        });
+        match renamed {
+            Ok(name) => {
+                if crate::profiles::slug(&name) != crate::profiles::slug(&current) {
+                    crate::profiles::delete(&current);
+                }
+                self.config.profile = name;
+                self.save_now();
+                cx.notify();
+            }
+            Err(error) => Self::profile_failed(error, window, cx),
+        }
+    }
+
+    /// Borra el perfil abierto (tras confirmarlo) y pasa a otro.
+    #[cfg(target_os = "linux")]
+    pub fn delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.profile_name();
+        let Some(next) = self.profile_names().into_iter().find(|name| *name != current) else { return };
+        if !self.profiles_free(window, cx) {
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &trf!("¿Eliminar el perfil «{current}»?", "Delete the profile “{current}”?"),
+            Some(tr(
+                "Se borran sus escenas y sus ajustes. Tus imágenes, vídeos y sonidos no se tocan.",
+                "Its scenes and settings are deleted. Your pictures, videos and sounds are left alone.",
+            )),
+            &[PromptButton::new(tr("Eliminar", "Delete")), PromptButton::cancel(tr("Cancelar", "Cancel"))],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update_in(cx, |m, window, cx| match crate::profiles::load(&next) {
+                Ok(profile) if !m.is_live() => {
+                    crate::profiles::delete(&current);
+                    m.open_profile(next, profile, window, cx);
+                }
+                Ok(_) => {}
+                Err(error) => Self::profile_failed(error, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn export_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, profile) = (self.profile_name(), crate::profiles::Profile::of(&self.config));
+        let folder = dirs::home_dir().unwrap_or_default();
+        let chosen = cx.prompt_for_new_path(&folder, Some(&format!("{name}.joelive")));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = chosen.await else { return };
+            if path.extension().is_none() {
+                path.set_extension("joelive");
+            }
+            let dest = path.clone();
+            // Con vídeos dentro puede tardar: fuera del hilo de la interfaz.
+            let result = cx.background_executor().spawn(async move { crate::profiles::export(&name, &profile, &dest) }).await;
+            this.update_in(cx, |_, window, cx| match result {
+                Ok(()) => {
+                    let reveal = path.clone();
+                    window.push_notification(
+                        Notification::success(path.file_name().unwrap_or_default().to_string_lossy().to_string())
+                            .title(tr("Perfil exportado (sin claves ni cuentas)", "Profile exported (no keys or accounts)"))
+                            .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
+                        cx,
+                    );
+                }
+                Err(error) => Self::profile_failed(error, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn import_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles_free(window, cx) {
+            return;
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Importar perfil", "Import profile").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let media = crate::profiles::media_dir();
+            let result = cx.background_executor().spawn(async move { crate::profiles::import(&path, &media) }).await;
+            this.update_in(cx, |m, window, cx| {
+                let opened = result.and_then(|(name, profile)| m.adopt_profile(name, profile, window, cx));
+                match opened {
+                    Ok(name) => window.push_notification(
+                        Notification::success(tr(
+                            "Elige aquí la cámara, el micrófono y la pantalla: cambian de un equipo a otro.",
+                            "Choose the camera, microphone and screen here: they differ from one computer to another.",
+                        ))
+                        .title(trf!("Perfil «{name}» importado", "Profile “{name}” imported")),
+                        cx,
+                    ),
+                    Err(error) => Self::profile_failed(error, window, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Guarda un perfil que viene de otro equipo y lo abre. Devuelve el nombre que le queda.
+    #[cfg(target_os = "linux")]
+    pub fn adopt_profile(
+        &mut self, name: String, mut profile: crate::profiles::Profile, window: &mut Window, cx: &mut Context<Self>,
+    ) -> anyhow::Result<String> {
+        if self.is_live() {
+            anyhow::bail!(tr("Detén antes la emisión y la grabación.", "Stop the stream and the recording first."));
+        }
+        let taken = self.profile_names();
+        let base: String = name.trim().chars().take(30).collect();
+        let base = if base.is_empty() { tr("Importado", "Imported").to_string() } else { base };
+        let name = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base} {n}")))
+            .find_map(|name| crate::profiles::check_name(&name, &taken).ok())
+            .unwrap_or(base);
+        // Lo que es de cada equipo: dónde se graba y qué micrófono hay.
+        profile.output.record_dir = self.config.output.record_dir.clone();
+        profile.audio.mic_device = None;
+        self.keep_profile()?;
+        crate::profiles::save(&name, &profile)?;
+        self.open_profile(name.clone(), profile, window, cx);
+        Ok(name)
+    }
+
+    /// Pone en marcha `profile` en lugar del que había.
+    #[cfg(target_os = "linux")]
+    fn open_profile(&mut self, name: String, profile: crate::profiles::Profile, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag = None;
+        self.selected = None;
+        profile.apply_to(&mut self.config);
+        self.config.profile = name;
+        self.config.normalize();
+        // Deshacer no cruza de un perfil a otro.
+        self.history = History::new(&self.config.scenes, self.config.active_scene);
+        let audio = self.config.audio.clone();
+        self.mic_slider.update(cx, |slider, cx| slider.set_value(audio.mic_volume, window, cx));
+        self.system_slider.update(cx, |slider, cx| slider.set_value(audio.system_volume, window, cx));
+        self.engine.set_video(&self.config.video);
+        self.engine.set_transition(self.config.transition);
+        self.engine.apply_audio(&self.config.audio);
+        self.vertical_changed(cx);
+        self.scene_changed(cx);
+        self.save_now();
+        log::info!("Perfil abierto: {}", self.profile_name());
+    }
+
     /// Pausa la grabación o la reanuda.
     #[cfg(target_os = "linux")]
     pub fn toggle_record_pause(&mut self, cx: &mut Context<Self>) {
@@ -2255,6 +2496,13 @@ impl Render for TopBar {
                     .gap_2()
                     .child(div().font_bold().text_sm().child("Joelive"))
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
+                    .map(|el| {
+                        #[cfg(target_os = "linux")]
+                        let el = el
+                            .child(own_clicks(div()).child(super::profiles::menu_button(&main, m.profile_name())))
+                            .child(div().text_color(theme.muted_foreground).text_xs().child("/"));
+                        el
+                    })
                     .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
             )
             .child(

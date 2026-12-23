@@ -341,7 +341,9 @@ pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<Main
     let current = m.config.active_scene().name.clone();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(current).placeholder(tr("Nombre de la escena", "Scene name")));
     let main = cx.entity().downgrade();
-    input.update(cx, |state, cx| state.focus(window, cx));
+    // Tras abrirse: el diálogo se queda el foco al aparecer, y hay que poder escribir sin hacer clic.
+    let focus = input.clone();
+    cx.defer_in(window, move |_, window, cx| focus.update(cx, |state, cx| state.focus(window, cx)));
     window.open_dialog(cx, move |dialog, _, _| {
         let (input2, main) = (input.clone(), main.clone());
         dialog
@@ -356,6 +358,36 @@ pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<Main
             .on_ok(move |_, _, cx| {
                 let name = input2.read(cx).value().to_string();
                 main.update(cx, |m, cx| m.rename_scene_by_id(scene_id, name, cx)).ok();
+                true
+            })
+    });
+}
+
+/// Pide un nombre y lo entrega a `apply`.
+#[cfg(target_os = "linux")]
+pub fn ask_name(
+    title: &'static str, placeholder: &'static str, current: String, confirm: &'static str, window: &mut Window,
+    cx: &mut Context<MainView>, apply: fn(&mut MainView, String, &mut Window, &mut Context<MainView>),
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(current).placeholder(placeholder));
+    let main = cx.entity().downgrade();
+    // Tras abrirse: el diálogo se queda el foco al aparecer, y hay que poder escribir sin hacer clic.
+    let focus = input.clone();
+    cx.defer_in(window, move |_, window, cx| focus.update(cx, |state, cx| state.focus(window, cx)));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (input2, main) = (input.clone(), main.clone());
+        dialog
+            .title(title)
+            .w(px(420.))
+            .child(Input::new(&input))
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                    .child(DialogAction::new().child(Button::new("name-ok").primary().label(confirm))),
+            )
+            .on_ok(move |_, window, cx| {
+                let name = input2.read(cx).value().to_string();
+                main.update(cx, |m, cx| apply(m, name, window, cx)).ok();
                 true
             })
     });

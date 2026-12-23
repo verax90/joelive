@@ -1915,6 +1915,9 @@ pub struct Config {
     pub destinations: Vec<Destination>,
     pub scenes: Vec<Scene>,
     pub active_scene: u64,
+    /// Perfil abierto (Linux); vacío, el de siempre. Los demás están en `profiles/`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     pub ui: UiSettings,
     /// Cuenta de Twitch conectada con «Conectar con Twitch».
     pub twitch: Option<TwitchAccount>,
@@ -2160,6 +2163,7 @@ impl Default for Config {
                 .collect(),
             scenes: vec![scene],
             active_scene,
+            profile: String::new(),
             ui: UiSettings::default(),
             twitch: None,
             youtube: None,

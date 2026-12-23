@@ -19,6 +19,8 @@ mod logging;
 mod oauth;
 mod requirements;
 #[cfg(target_os = "linux")]
+mod profiles;
+#[cfg(target_os = "linux")]
 mod scene_templates;
 mod obs_import;
 #[cfg(target_os = "linux")]

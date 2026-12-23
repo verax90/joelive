@@ -1160,3 +1160,91 @@ fn scene_templates_are_added_and_opened(cx: &mut TestAppContext) {
     });
     main.update(cx, |m, _| m.engine.shutdown());
 }
+
+/// Cada perfil guarda sus escenas y su calidad; los destinos son de la app.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn profiles_keep_their_own_scenes_and_settings(cx: &mut TestAppContext) {
+    use gpui_kit::VisualTestContext;
+    let (handle, main) = open(cx);
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| {
+        main.update(cx, |m, cx| {
+            let first = m.profile_name();
+            assert_eq!(m.profile_names(), vec![first.clone()]);
+            let scenes = m.config.scenes.clone();
+            let destinations = m.config.destinations.clone();
+
+            m.new_profile(" Música ".into(), window, cx);
+            assert_eq!(m.profile_name(), "Música");
+            assert_eq!(m.config.scenes, scenes, "empieza igual que el anterior");
+            m.add_scene(cx);
+            m.config.video.fps = 60;
+            m.config.output.video_bitrate_kbps = 9000;
+            m.undo(cx);
+            assert_eq!(m.config.scenes.len(), scenes.len(), "deshacer sigue yendo dentro del perfil");
+            m.add_scene(cx);
+            let (music, n) = (m.config.scenes.clone(), m.profile_names().len());
+
+            // Un nombre repetido no crea nada.
+            m.new_profile("música".into(), window, cx);
+            assert_eq!((m.profile_name().as_str(), m.profile_names().len()), ("Música", n));
+
+            m.switch_profile(&first, window, cx);
+            assert_eq!(m.profile_name(), first);
+            assert_eq!(m.config.scenes, scenes);
+            assert_ne!(m.config.output.video_bitrate_kbps, 9000);
+            m.undo(cx);
+            assert_eq!(m.config.scenes, scenes, "deshacer no trae lo del otro perfil");
+
+            m.switch_profile("Música", window, cx);
+            assert_eq!(m.config.scenes, music);
+            assert_eq!((m.config.video.fps, m.config.output.video_bitrate_kbps), (60, 9000));
+            assert_eq!(m.config.destinations, destinations);
+
+            m.rename_profile("Directo de música".into(), window, cx);
+            assert_eq!(m.profile_names(), vec!["Directo de música".to_string(), first.clone()]);
+            assert_eq!(Config::load().profile, "Directo de música", "queda guardado");
+
+            // Uno que llega de otro equipo con un nombre ya usado.
+            let mut foreign = crate::profiles::Profile::of(&m.config);
+            foreign.audio.mic_device = Some("micro-de-otro-equipo".into());
+            foreign.output.record_dir = "/no/existe/aqui".into();
+            let name = m.adopt_profile("Directo de música".into(), foreign, window, cx).unwrap();
+            assert_eq!(name, "Directo de música 2");
+            assert_eq!(m.profile_name(), name);
+            assert_eq!(m.config.audio.mic_device, None);
+            assert_ne!(m.config.output.record_dir, "/no/existe/aqui");
+            assert_eq!(m.profile_names().len(), 3);
+        });
+    });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// El nombre de un perfil nuevo se escribe en su diálogo y se acepta con Intro.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_new_profile_takes_the_name_typed_in_its_dialog(cx: &mut TestAppContext) {
+    use gpui_kit::VisualTestContext;
+    let (handle, main) = open(cx);
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| {
+        main.update(cx, |_, cx| {
+            dialogs::ask_name("Nuevo perfil", "Nombre", String::new(), "Crear", window, cx, |m, name, window, cx| {
+                m.new_profile(name, window, cx)
+            });
+        });
+        frame(window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| frame(window, cx));
+    cx.simulate_input("Programación");
+    cx.update(|window, cx| frame(window, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    main.update(&mut cx, |m, _| {
+        assert_eq!(m.profile_name(), "Programación");
+        assert_eq!(m.profile_names().len(), 2);
+        m.engine.shutdown();
+    });
+}

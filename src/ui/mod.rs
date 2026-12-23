@@ -18,6 +18,8 @@ mod live_panel;
 mod twitch;
 #[cfg(target_os = "linux")]
 mod prompt;
+#[cfg(target_os = "linux")]
+mod profiles;
 mod update;
 mod youtube;
 #[cfg(test)]
