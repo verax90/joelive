@@ -41,6 +41,17 @@ impl Sounds {
         self.play_to(path, volume, mixer, to_mix, true)
     }
 
+    /// Un aviso para quien emite: sólo por los altavoces, con el sonido de
+    /// mensaje del escritorio (si no está instalado, en silencio).
+    pub fn play_alert(&self, mixer: &Arc<Mixer>) {
+        const FILE: &str = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga";
+        if std::path::Path::new(FILE).exists()
+            && let Err(error) = self.play_to(FILE, 0.8, mixer, false, true)
+        {
+            log::warn!("Sonido de aviso: {error:#}");
+        }
+    }
+
     /// Como `play`; `speakers: false` no lo saca por los altavoces (pruebas).
     fn play_to(&self, path: &str, volume: f32, mixer: &Arc<Mixer>, to_mix: bool, speakers: bool) -> Result<()> {
         let volume = volume.clamp(0.0, 1.0);

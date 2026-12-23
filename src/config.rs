@@ -1941,6 +1941,9 @@ pub struct YouTubeClient {
 pub struct YouTubeAccount {
     pub channel_id: String,
     pub title: String,
+    /// Con el que le mencionan («@joedoe»). Vacío en cuentas guardadas antes.
+    #[serde(default)]
+    pub handle: String,
     pub access_token: String,
     pub refresh_token: String,
 }
@@ -1987,6 +1990,16 @@ impl TwitchAccount {
     }
 }
 
+/// Quién puede llamar la atención mencionando al canal en el chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatAlerts {
+    #[default]
+    Everyone,
+    /// Sólo los moderadores del canal.
+    Moderators,
+    Off,
+}
+
 /// Preferencias de la ventana que se recuerdan entre sesiones.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2009,6 +2022,10 @@ pub struct UiSettings {
     pub chat_zoom: i32,
     /// Insignias de Twitch (suscriptor, moderador…) junto a cada mensaje del chat.
     pub twitch_badges: bool,
+    /// De quién avisa el chat cuando mencionan al canal.
+    pub chat_alerts: ChatAlerts,
+    /// Sin sonido al llegar un aviso del chat.
+    pub chat_alerts_muted: bool,
     /// Lienzos ocultos en el preview cuando hay lienzo vertical (siempre se ve alguno).
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
@@ -2549,6 +2566,7 @@ mod tests {
         let mut account = YouTubeAccount {
             channel_id: "UCcanal".into(),
             title: "Canal".into(),
+            handle: String::new(),
             access_token: String::new(),
             refresh_token: String::new(),
         };

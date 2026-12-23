@@ -379,7 +379,7 @@ impl LivePanel {
         let statuses = self.chat_statuses(cx);
         let c = self.chat.read(cx);
         let empty = c.lines().is_empty();
-        // Los avisos del moderador cuya línea no se ve entera se fijan encima del chat. Se decide
+        // Los avisos cuya línea no se ve entera se fijan encima del chat. Se decide
         // al colocar la lista, en el mismo frame: `alert_rows` apunta dónde ha quedado cada línea.
         let alert_rows: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>> = Rc::default();
         let alerts: Vec<(u64, AnyElement)> = c
@@ -956,6 +956,7 @@ mod tests {
         config.youtube = Some(YouTubeAccount {
             channel_id: "UC1".into(),
             title: "midudev".into(),
+            handle: "@midudev".into(),
             access_token: "a".into(),
             refresh_token: "r".into(),
         });
@@ -1100,10 +1101,10 @@ mod tests {
         main.update(&mut cx, |m, _| m.engine.shutdown());
     }
 
-    /// El aviso del moderador se fija cuando su línea deja de verse; se quita con un clic o solo.
+    /// Una mención al canal se fija cuando su línea deja de verse; se quita con un clic o solo.
     #[gpui_kit::test]
     #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
-    fn moderator_alerts_are_pinned_once_out_of_view(cx: &mut TestAppContext) {
+    fn mentions_are_pinned_once_out_of_view(cx: &mut TestAppContext) {
         let (handle, shell) = open_shell(cx, config_with_accounts(), None);
         let main = shell.read_with(cx, |s, _| s.main().clone());
         let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
@@ -1113,7 +1114,7 @@ mod tests {
         let alert = |cx: &mut VisualTestContext| {
             chat.update(cx, |c, cx| {
                 let Line::Message(message) = &c.lines()[0].line else { unreachable!() };
-                let message = chat::Message { name: "pheralb".into(), text: "@midudev no se te oye".into(), ..message.clone() };
+                let message = chat::Message { author: "viewer".into(), name: "viewer".into(), badges: Vec::new(), text: "@midudev no se te oye".into(), ..message.clone() };
                 c.push(Line::Message(message), cx);
             });
             cx.run_until_parked();

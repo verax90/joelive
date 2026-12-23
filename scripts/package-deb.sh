@@ -49,7 +49,7 @@ Maintainer: Joe Doe <noreply@joedoe.dev>
 Homepage: https://stream.joedoe.dev/joelive/
 Installed-Size: $(du -k --total --apparent-size "$root/usr" | tail -1 | cut -f1)
 Depends: $libs, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-pipewire, xdg-desktop-portal, mesa-vulkan-drivers | vulkan-icd
-Recommends: gstreamer1.0-libav, pipewire-pulse
+Recommends: gstreamer1.0-libav, pipewire-pulse, sound-theme-freedesktop
 Description: Live streaming and recording app for Linux
  Stream to Twitch, YouTube, Kick or any RTMP server at the same time, and
  record to MP4. Screen, cameras with background removal, video, images, text,

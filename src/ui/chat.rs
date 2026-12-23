@@ -4,7 +4,7 @@
 use super::main_view::MainView;
 use super::twitch::Twitch;
 use super::{AppIcon, palette};
-use crate::config::{ChatHighlight, ChatMessage, Platform, UiSettings};
+use crate::config::{ChatAlerts, ChatHighlight, ChatMessage, Platform, UiSettings};
 use crate::engine::Engine;
 use crate::i18n::tr;
 use gpui_kit::component::message_scroller::MessageScrollerState;
@@ -15,7 +15,7 @@ use gpui_kit::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod twitch_alerts;
 
@@ -25,10 +25,10 @@ const EVENT_BATCH: usize = 64;
 /// Mensajes de cada plataforma que reciben las fuentes «Chat»: más de los que caben.
 const FEED_LINES: usize = 50;
 
-/// Cuando este moderador menciona al canal, quiere avisar de algo: su mensaje se
-/// destaca y queda fijado si deja de verse.
-const MODERATOR: &str = "pheralb";
-const MENTION: &str = "@midudev";
+/// Avisos fijados a la vez como mucho (los más recientes), para no tapar el chat.
+const MAX_ALERTS: usize = 3;
+/// Entre un sonido de aviso y el siguiente.
+const ALERT_SOUND_GAP: Duration = Duration::from_secs(5);
 /// Lo que tarda en quitarse solo un aviso fijado, desde que llega.
 pub const ALERT_TIME: Duration = Duration::from_secs(120);
 
@@ -132,13 +132,28 @@ pub struct Message {
 }
 
 impl Message {
-    /// Aviso del moderador al canal.
-    pub fn is_alert(&self) -> bool {
-        self.name.trim_start_matches('@').eq_ignore_ascii_case(MODERATOR)
-            && self
-                .text
-                .split(|c: char| !(c.is_alphanumeric() || c == '@' || c == '_'))
-                .any(|word| word.eq_ignore_ascii_case(MENTION))
+    /// Menciona a alguno de `names` («@nombre», sin distinguir mayúsculas).
+    fn mentions(&self, names: &[String]) -> bool {
+        // Los alias de YouTube admiten puntos y guiones; al final son puntuación.
+        self.text
+            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '@' | '_' | '.' | '-')))
+            .filter_map(|word| word.trim_end_matches(['.', '-']).strip_prefix('@'))
+            .any(|word| names.iter().any(|name| name.to_lowercase() == word.to_lowercase()))
+    }
+
+    fn has_role(&self, badge: &Badge, twitch: &[&str]) -> bool {
+        self.badges.iter().any(|b| match b {
+            Badge::Twitch((set, _)) => twitch.contains(&set.as_str()),
+            other => other == badge,
+        })
+    }
+
+    fn from_owner(&self) -> bool {
+        self.has_role(&Badge::Owner, &["broadcaster"])
+    }
+
+    fn from_moderator(&self) -> bool {
+        self.has_role(&Badge::Moderator, &["moderator", "lead_moderator"])
     }
 }
 
@@ -188,6 +203,8 @@ pub struct ChatLine {
     pub key: u64,
     pub line: Line,
     pub deleted: bool,
+    /// Menciona al canal: va destacado.
+    alert: bool,
 }
 
 pub struct Chat {
@@ -210,8 +227,14 @@ pub struct Chat {
     cached_bytes: usize,
     dirty_emotes: HashSet<String>,
     refresh_pending: bool,
-    /// Avisos del moderador sin descartar, con la clave de su línea.
+    /// Menciones al canal sin descartar, con la clave de su línea.
     alerts: Vec<(u64, Message)>,
+    /// Cómo se llama el canal en cada plataforma, sin la «@».
+    own_names: HashMap<Platform, Vec<String>>,
+    /// Ver `UiSettings::chat_alerts` y `UiSettings::chat_alerts_muted`.
+    alerts_from: ChatAlerts,
+    alerts_muted: bool,
+    last_alert_sound: Option<Instant>,
     /// Ver `UiSettings::chat_zoom` y `UiSettings::twitch_badges`.
     zoom: i32,
     twitch_badges: bool,
@@ -237,6 +260,10 @@ impl Chat {
             dirty_emotes: HashSet::new(),
             refresh_pending: false,
             alerts: Vec::new(),
+            own_names: HashMap::new(),
+            alerts_from: ui.chat_alerts,
+            alerts_muted: ui.chat_alerts_muted,
+            last_alert_sound: None,
             zoom: ui.chat_zoom,
             twitch_badges: ui.twitch_badges,
             twitch_alerts: Default::default(),
@@ -246,6 +273,8 @@ impl Chat {
     pub fn set_look(&mut self, ui: &UiSettings, cx: &mut Context<Self>) {
         self.zoom = ui.chat_zoom;
         self.twitch_badges = ui.twitch_badges;
+        self.alerts_from = ui.chat_alerts;
+        self.alerts_muted = ui.chat_alerts_muted;
         self.scroller.update(cx, |s, cx| s.remeasure(cx));
         cx.notify();
     }
@@ -253,6 +282,31 @@ impl Chat {
     /// Por cuánto se multiplican los tamaños del chat.
     fn scale(&self) -> f32 {
         1. + self.zoom as f32 * 0.1
+    }
+
+    /// Los nombres con los que se menciona al canal en `platform`.
+    pub fn set_own_names(&mut self, platform: Platform, names: &[String]) {
+        let names = names.iter().map(|n| n.trim_start_matches('@').to_string()).filter(|n| !n.is_empty()).collect();
+        self.own_names.insert(platform, names);
+    }
+
+    fn is_alert(&self, message: &Message) -> bool {
+        let allowed = match self.alerts_from {
+            ChatAlerts::Everyone => true,
+            ChatAlerts::Moderators => message.from_moderator(),
+            ChatAlerts::Off => false,
+        };
+        allowed && !message.from_owner() && self.own_names.get(&message.platform).is_some_and(|names| message.mentions(names))
+    }
+
+    fn sound_alert(&mut self, cx: &App) {
+        let now = cx.background_executor().now();
+        if self.alerts_muted || self.last_alert_sound.is_some_and(|at| now.duration_since(at) < ALERT_SOUND_GAP) {
+            return;
+        }
+        self.last_alert_sound = Some(now);
+        #[cfg(all(target_os = "linux", not(test)))]
+        self.engine.play_alert();
     }
 
     pub fn alerts(&self) -> &[(u64, Message)] {
@@ -284,17 +338,21 @@ impl Chat {
             }
             let key = self.next_key;
             self.next_key += 1;
+            let alert = matches!(&line, Line::Message(message) if self.is_alert(message));
             if let Line::Message(message) = &line
-                && message.is_alert()
+                && alert
             {
+                self.sound_alert(cx);
                 self.alerts.push((key, message.clone()));
+                let extra = self.alerts.len().saturating_sub(MAX_ALERTS);
+                self.alerts.drain(..extra);
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(ALERT_TIME).await;
                     this.update(cx, |this, cx| this.dismiss_alert(key, cx)).ok();
                 })
                 .detach();
             }
-            self.lines.push_back(ChatLine { key, line, deleted: false });
+            self.lines.push_back(ChatLine { key, line, deleted: false, alert });
             added += 1;
         }
         if added == 0 {
@@ -860,9 +918,9 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
     };
     let label = message.label.as_ref().filter(|_| !line.deleted);
     let paid = message.super_chat.as_ref().filter(|_| !line.deleted);
-    // Los avisos del moderador y los mensajes especiales van sobre un fondo de su color.
+    // Las menciones al canal y los mensajes especiales van sobre un fondo de su color.
     let tint: Option<Hsla> = match label {
-        _ if !line.deleted && message.is_alert() => Some(palette::warn()),
+        _ if !line.deleted && line.alert => Some(palette::warn()),
         label => label.map(|label| rgb(label.color).into()),
     };
     let key = line.key;
@@ -951,7 +1009,7 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
         .into_any_element()
 }
 
-/// Aviso del moderador fijado sobre el chat. Un clic en cualquier punto lo descarta.
+/// Mención al canal fijada sobre el chat. Un clic en cualquier punto lo descarta.
 pub fn pinned_alert(chat: &Chat, key: u64, message: &Message, handle: WeakEntity<Chat>, cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     div()
@@ -1137,15 +1195,41 @@ mod tests {
     }
 
     #[test]
-    fn alerts_are_mentions_from_the_moderator() {
-        let alert = |name: &str, text: &str| {
-            Message { name: name.into(), text: text.into(), ..message(vec![], None) }.is_alert()
-        };
-        assert!(alert("pheralb", "@midudev no se te oye"));
-        assert!(alert("@Pheralb", "oye, @MiduDev: el micro"));
-        assert!(!alert("pheralb", "hola midudev"));
-        assert!(!alert("pheralb", "mirad @midudev_fan"));
-        assert!(!alert("otro", "@midudev hola"));
+    fn mentions_need_the_whole_name() {
+        let names = ["joedoe".to_string(), "Joe.Doe".to_string()];
+        let mentions = |text: &str| Message { text: text.into(), ..message(vec![], None) }.mentions(&names);
+        assert!(mentions("@joedoe no se te oye"));
+        assert!(mentions("oye, @JoeDoe: el micro"));
+        assert!(mentions("qué grande @joe.doe."));
+        assert!(!mentions("hola joedoe"));
+        assert!(!mentions("mirad @joedoe_fan"));
+        assert!(!mentions("escribe a hola@joedoe"));
+    }
+
+    /// Avisa de quien toca según el ajuste, nunca de uno mismo, y fija pocos.
+    #[gpui_kit::test]
+    fn alerts_follow_the_setting(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        let mention = |badges: Vec<Badge>| Message { text: "@joedoe hola".into(), ..message(badges, None) };
+        let twitch_mod = Message { platform: Platform::Twitch, ..mention(vec![Badge::Twitch(("moderator".into(), "1".into()))]) };
+        chat.update(cx, |c, cx| {
+            assert!(!c.is_alert(&mention(vec![])), "sin cuenta no hay nombre");
+            c.set_own_names(Platform::YouTube, &["@JoeDoe".to_string()]);
+            assert!(c.is_alert(&mention(vec![])));
+            assert!(!c.is_alert(&mention(vec![Badge::Owner])), "lo que escribe uno mismo no avisa");
+            assert!(!c.is_alert(&twitch_mod), "cada plataforma, su nombre");
+            c.set_own_names(Platform::Twitch, &["joedoe".to_string()]);
+            c.set_look(&UiSettings { chat_alerts: ChatAlerts::Moderators, ..Default::default() }, cx);
+            assert!(!c.is_alert(&mention(vec![Badge::Member])));
+            assert!(c.is_alert(&mention(vec![Badge::Moderator])) && c.is_alert(&twitch_mod));
+            c.set_look(&UiSettings { chat_alerts: ChatAlerts::Off, ..Default::default() }, cx);
+            assert!(!c.is_alert(&twitch_mod));
+            c.set_look(&UiSettings::default(), cx);
+            c.push_batch((0..10).map(|_| Line::Message(mention(vec![]))), cx);
+            assert_eq!(c.alerts().len(), MAX_ALERTS);
+        });
+        main.update(cx, |m, _| m.engine.shutdown());
     }
 
     #[test]

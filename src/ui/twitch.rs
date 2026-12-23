@@ -179,6 +179,7 @@ impl Twitch {
     #[cfg(test)]
     pub fn fake_session(&mut self, cx: &mut Context<Self>) {
         self.user = Some(api::User { id: "1".into(), login: "midudev".into(), display_name: "midudev".into() });
+        self.chat.update(cx, |c, _| c.set_own_names(Platform::Twitch, &["midudev".to_string()]));
         self.expired = false;
         self.chat_status = ChatStatus::Connected;
         let message = |login: &str, text: &str, badges: &[&str]| ChatMessage {
@@ -213,6 +214,7 @@ impl Twitch {
         let session = self.session;
         client.set_on_refresh(accounts::store_refreshes(cx, move |this| this.session == session, Self::store_tokens));
         self.client = Some(client);
+        self.chat.update(cx, |c, _| c.set_own_names(Platform::Twitch, &[user.login.clone(), user.display_name.clone()]));
         self.user = Some(user);
         self.expired = false;
         self.me = None;

@@ -5,7 +5,7 @@ use super::lucide;
 use super::{AppIcon, palette};
 use crate::i18n::tr;
 use crate::config::{
-    AUDIO_BITRATES, Canvas, Config, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
+    AUDIO_BITRATES, Canvas, ChatAlerts, Config, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
     RateControl,
     RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
 };
@@ -119,8 +119,8 @@ fn section_lead(ix: usize) -> &'static str {
         },
         3 => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
-        _ if LINUX => tr("Idioma y tamaño de la interfaz.", "Language and interface size."),
-        _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
+        _ if LINUX => tr("Idioma, tamaño de la interfaz y avisos del chat.", "Language, interface size and chat alerts."),
+        _ => tr("Idioma, notificaciones, avisos del chat y botones del ratón.", "Language, notifications, chat alerts and mouse buttons."),
     }
 }
 
@@ -1534,6 +1534,47 @@ impl SettingsView {
                 cx,
             ));
         }
+        let alerts = m.config.ui.chat_alerts;
+        let chat_rows = [
+            row(
+                tr("Avisar si me mencionan", "Alert me when I'm mentioned"),
+                Some(tr(
+                    "Destaca los mensajes con tu @nombre y los deja fijados arriba un par de minutos.",
+                    "Highlights messages with your @name and keeps them pinned at the top for a couple of minutes.",
+                )),
+                choice(
+                    "chat-alerts",
+                    main,
+                    vec![
+                        (tr("Cualquiera", "Anyone").into(), ChatAlerts::Everyone),
+                        (tr("Sólo moderadores", "Moderators only").into(), ChatAlerts::Moderators),
+                        (tr("Nunca", "Never").into(), ChatAlerts::Off),
+                    ],
+                    alerts,
+                    false,
+                    |m, alerts, cx| {
+                        m.config.ui.chat_alerts = alerts;
+                        m.chat_look_changed(cx);
+                    },
+                ),
+                cx,
+            ),
+            row(
+                tr("Sonido del aviso", "Alert sound"),
+                Some(tr(
+                    "Suena en tu equipo. Si emites el audio del sistema, también se oye en el directo.",
+                    "Plays on your computer. If you stream system audio, viewers hear it too.",
+                )),
+                Switch::new("chat-alert-sound")
+                    .checked(!m.config.ui.chat_alerts_muted)
+                    .disabled(alerts == ChatAlerts::Off)
+                    .on_change(on(main, |m, on: &bool, _, cx| {
+                        m.config.ui.chat_alerts_muted = !*on;
+                        m.chat_look_changed(cx);
+                    })),
+                cx,
+            ),
+        ];
         v_flex()
             .gap_6()
             .child(group(
@@ -1541,6 +1582,7 @@ impl SettingsView {
                 app_rows,
                 cx,
             ))
+            .child(group(tr("Chat", "Chat"), chat_rows, cx))
             // Los botones extra del ratón todavía no se leen en Linux.
             .when(!LINUX, |el| el.child(
                 v_flex()

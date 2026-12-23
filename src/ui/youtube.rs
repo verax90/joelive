@@ -87,7 +87,7 @@ impl YouTube {
     pub fn start(&mut self, account: Option<YouTubeAccount>, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
         let Some(account) = account else { return };
-        let channel = api::Channel { id: account.channel_id, title: account.title };
+        let channel = api::Channel { id: account.channel_id, title: account.title, handle: account.handle };
         let Some(credentials) = self.credentials(cx) else {
             self.channel = Some(channel);
             self.expired = true;
@@ -103,7 +103,7 @@ impl YouTube {
     /// Sesión ficticia para los tests de interfaz (sin red).
     #[cfg(test)]
     pub fn fake_session(&mut self, cx: &mut Context<Self>) {
-        self.channel = Some(api::Channel { id: "UC1".into(), title: "midudev".into() });
+        self.channel = Some(api::Channel { id: "UC1".into(), title: "midudev".into(), handle: "@midudev".into() });
         self.expired = false;
         self.status = Status::Live { title: "Directo de prueba".into() };
         let message = |id: &str, name: &str, text: &str, amount: Option<&str>, moderator: bool| {
@@ -131,6 +131,9 @@ impl YouTube {
         let session = self.session;
         client.set_on_refresh(accounts::store_refreshes(cx, move |this| this.session == session, Self::store_tokens));
         self.client = Some(client);
+        // Sin alias guardado, el nombre del canal sin espacios suele ser el mismo.
+        let names = [channel.handle.clone(), channel.title.split_whitespace().collect()];
+        self.chat.update(cx, |c, _| c.set_own_names(Platform::YouTube, &names));
         self.channel = Some(channel);
         self.expired = false;
         self.status = Status::Waiting;
@@ -258,6 +261,7 @@ impl YouTube {
         let account = YouTubeAccount {
             channel_id: channel.id.clone(),
             title: channel.title.clone(),
+            handle: channel.handle.clone(),
             access_token,
             refresh_token,
         };

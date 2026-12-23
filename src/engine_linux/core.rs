@@ -569,6 +569,11 @@ impl Engine {
         self.inner.sounds.play(path, volume, &self.inner.mixer, to_mix)
     }
 
+    /// Suena un aviso del chat, sólo para quien emite.
+    pub fn play_alert(&self) {
+        self.inner.sounds.play_alert(&self.inner.mixer);
+    }
+
     /// Para todos los sonidos de la botonera.
     pub fn stop_sounds(&self) {
         self.inner.sounds.stop_all();

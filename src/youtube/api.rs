@@ -342,6 +342,8 @@ mod viewers_tests {
 pub struct Channel {
     pub id: String,
     pub title: String,
+    /// «@joedoe» (puede faltar en canales antiguos).
+    pub handle: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -425,6 +427,7 @@ impl Client {
         Ok(Channel {
             id: item["id"].as_str().unwrap_or_default().to_string(),
             title: item["snippet"]["title"].as_str().unwrap_or_default().to_string(),
+            handle: item["snippet"]["customUrl"].as_str().unwrap_or_default().to_string(),
         })
     }
 
