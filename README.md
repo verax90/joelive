@@ -18,7 +18,8 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - **Camera background removal** without a green screen, on your own computer.
 - **Scenes** with cut, fade, fade to black or move transitions.
 - **Soundboard** with shortcuts that also work from other apps on GNOME.
-- **Recording** to MP4, with or without streaming.
+- **Recording** to MP4, with or without streaming, in its own quality (or the same as the stream).
+- **Dynamic bitrate**: lowers the video bitrate when the connection struggles and raises it back afterwards.
 - **Import from OBS**: scenes, sources and settings (`joelive --import-obs --dry-run` shows what it would do).
 - In **English and Spanish**.
 
@@ -26,7 +27,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 
 - The vertical canvas: Instagram and TikTok get the landscape picture.
 - Web pages as a source.
-- HEVC, Twitch Enhanced Broadcasting and a separate recording quality: the recording is the stream's video.
+- HEVC and Twitch Enhanced Broadcasting.
 - Mouse buttons as shortcuts.
 - Signing in to Twitch or YouTube needs your own app credentials; a stream key always works.
 
