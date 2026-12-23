@@ -16,6 +16,8 @@ mod settings;
 mod chat;
 mod live_panel;
 mod twitch;
+#[cfg(target_os = "linux")]
+mod prompt;
 mod update;
 mod youtube;
 #[cfg(test)]
@@ -405,6 +407,8 @@ pub fn run() {
             gpui_kit::init(cx);
             apply_theme(cx);
             bind_keys(cx);
+            #[cfg(target_os = "linux")]
+            prompt::install(cx);
             // El idioma del sistema antes de cargar: una configuración nueva crea
             // su escena por defecto con el nombre en ese idioma.
             crate::i18n::apply(crate::i18n::Language::System);

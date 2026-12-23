@@ -290,7 +290,7 @@ pub struct Frames {
     /// Vídeos, por id de fuente.
     pub videos: HashMap<u64, Frame>,
     /// Las mismas cámaras sin el fondo, si alguna fuente lo pide.
-    pub cutouts: HashMap<String, Frame>,
+    pub cutouts: HashMap<String, super::segment::Cutout>,
     /// El mensaje del chat que se pinta en las fuentes «Chat individual».
     pub chat: Option<ShownChat>,
     /// La alerta que se pinta en las fuentes «Alertas de Twitch».
@@ -648,20 +648,24 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        let cut: std::collections::HashSet<String> = std::iter::once(&scene)
-            .chain(from.as_ref())
-            .flat_map(|scene| scene.sources.iter())
-            .filter(|s| s.visible && s.effects.remove_background)
-            .filter_map(|s| match &s.kind {
-                SourceKind::Camera { device_id } => Some(device_id.clone()),
-                _ => None,
-            })
-            .collect();
+        // Las que separan a la persona del fondo, y cuánto se desenfoca este.
+        let mut cut: HashMap<String, Option<f32>> = HashMap::new();
+        for source in std::iter::once(&scene).chain(from.as_ref()).flat_map(|scene| &scene.sources) {
+            let SourceKind::Camera { device_id } = &source.kind else { continue };
+            let fx = &source.effects;
+            if source.visible && fx.needs_cutout() {
+                let blur = cut.entry(device_id.clone()).or_default();
+                if fx.blur_background {
+                    *blur = Some(blur.unwrap_or(0.0).max(fx.blur));
+                }
+            }
+        }
         {
             let mut cutouts = self.inner.cutouts.lock();
-            cutouts.retain(|id, _| cut.contains(id));
-            for id in cut {
-                if cutouts.contains_key(&id) {
+            cutouts.retain(|id, _| cut.contains_key(id));
+            for (id, blur) in cut {
+                if let Some(cutter) = cutouts.get(&id) {
+                    cutter.set_blur(blur);
                     continue;
                 }
                 let inner = Arc::downgrade(&self.inner);
@@ -672,6 +676,7 @@ impl Engine {
                 };
                 match super::segment::Cutter::start("camera", source) {
                     Ok(cutter) => {
+                        cutter.set_blur(blur);
                         cutouts.insert(id, cutter);
                     }
                     Err(e) => log::error!("No se pudo quitar el fondo de {id:?}: {e:#}"),

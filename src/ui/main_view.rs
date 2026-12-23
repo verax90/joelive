@@ -569,7 +569,7 @@ impl MainView {
             )
         };
         let answer =
-            window.prompt(PromptLevel::Warning, &title, Some(&detail), &[confirm, tr("Cancelar", "Cancel")], cx);
+            window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::new(confirm), PromptButton::cancel(tr("Cancelar", "Cancel"))], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
@@ -1569,10 +1569,10 @@ impl MainView {
         }
         let detail = problems.iter().map(|p| format!("• {p}")).collect::<Vec<_>>().join("\n");
         let answer = window.prompt(
-            PromptLevel::Warning,
+            PromptLevel::Info,
             tr("Revisa esto antes de emitir", "Check this before streaming"),
             Some(&detail),
-            &[tr("Emitir igualmente", "Stream anyway"), tr("Cancelar", "Cancel")],
+            &[PromptButton::new(tr("Emitir igualmente", "Stream anyway")), PromptButton::cancel(tr("Cancelar", "Cancel"))],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {

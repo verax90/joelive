@@ -4,7 +4,7 @@ use super::main_view::{Devices, MainView};
 use super::{AppIcon, dropdown, palette, parse_hex_color, pick_path};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, Source, SourceKind,
+    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Look, Mask, Platform, Source, SourceKind,
     ReplaySource, TwitchAlertStyle, Visualizer, VisualizerStyle, now_ms,
 };
 use crate::engine::devices::{self, CameraModes, DeviceInfo, DisplayInfo};
@@ -413,6 +413,10 @@ struct EffectsFields {
     radius: Entity<InputState>,
     border_width: Entity<InputState>,
     border_color: Entity<InputState>,
+    /// Brillo, contraste, saturación y temperatura (-1 a 1).
+    adjust: [Entity<SliderState>; 4],
+    /// Cuánto se desenfoca el fondo (0 a 1).
+    blur: Entity<SliderState>,
 }
 
 /// Campos de la fuente «Chat» (el resto son menús e interruptores).
@@ -567,6 +571,16 @@ impl SourceEditor {
             }));
             slider
         });
+        let mut slider = |min: f32, value: f32, cx: &mut Context<Self>| {
+            let state = cx.new(|_| SliderState::new().min(min).max(1.).step(0.01).default_value(value));
+            subs.push(cx.subscribe_in(&state, window, |this: &mut Self, _, _: &SliderEvent, window, cx| this.apply(window, cx)));
+            state
+        };
+        let effect_sliders = source.kind.supports_effects().then(|| {
+            let fx = &source.effects;
+            let adjust = [fx.brightness, fx.contrast, fx.saturation, fx.temperature].map(|value| slider(-1., value, cx));
+            (adjust, slider(0., fx.blur, cx))
+        });
         let mut field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder));
             subs.push(cx.subscribe_in(&state, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
@@ -581,12 +595,14 @@ impl SourceEditor {
         let mut subtitle = None;
         let (mut end_color, mut bars) = (None, None);
         let (mut countdown, mut chat, mut alerts) = (None, None, None);
-        let effects = source.kind.supports_effects().then(|| {
+        let effects = effect_sliders.map(|(adjust, blur)| {
             let fx = &source.effects;
             EffectsFields {
                 radius: field(format!("{:.0}", fx.radius), "32", cx),
                 border_width: field(format!("{:.0}", fx.border_width), "0", cx),
                 border_color: field(format!("#{:06X}", fx.border_rgb), "#RRGGBB", cx),
+                adjust,
+                blur,
             }
         });
         match &source.kind {
@@ -774,6 +790,8 @@ impl SourceEditor {
         let effect_fields = self.effects.as_ref().map(|f| {
             (number(&f.radius, cx), number(&f.border_width, cx), parse_hex_color(&read(&f.border_color, cx)))
         });
+        let effect_sliders =
+            self.effects.as_ref().map(|f| (f.adjust.each_ref().map(|s| s.read(cx).value().start()), f.blur.read(cx).value().start()));
         let countdown = self.countdown.as_ref().map(|f| CountdownInput {
             duration: parse_duration(f.duration.each_ref().map(|s| read(s, cx))),
             size: font_size,
@@ -873,6 +891,11 @@ impl SourceEditor {
                         if let Some(c) = border_rgb {
                             fx.border_rgb = c;
                         }
+                    }
+                    if let Some((adjust, blur)) = effect_sliders {
+                        let fx = &mut source.effects;
+                        [fx.brightness, fx.contrast, fx.saturation, fx.temperature] = adjust.map(|v| v.clamp(-1., 1.));
+                        fx.blur = blur.clamp(0., 1.);
                     }
                     source.crop
                 }) else {
@@ -1272,7 +1295,9 @@ impl SourceEditor {
                 app,
             ),
         ];
-        if kind.supports_background_removal() {
+        #[cfg(target_os = "linux")]
+        rows.extend(self.linux_effect_rows(kind, fx, cx));
+        if !cfg!(target_os = "linux") && kind.supports_background_removal() {
             rows.push(row(
                 tr("Fondo", "Background"),
                 v_flex()
@@ -1309,6 +1334,115 @@ impl SourceEditor {
                 app,
             ));
         }
+        rows
+    }
+
+    /// Imagen, aspecto y fondo: lo que sólo sabe hacer el compositor de Linux.
+    #[cfg(target_os = "linux")]
+    fn linux_effect_rows(&self, kind: &SourceKind, fx: &Effects, cx: &Context<Self>) -> Vec<Div> {
+        let Some(fields) = &self.effects else { return Vec::new() };
+        let app: &App = cx;
+        let editor = cx.entity().downgrade();
+        let mut rows = Vec::new();
+        if kind.supports_background_removal() {
+            #[derive(Clone, Copy, PartialEq)]
+            enum Background {
+                Keep,
+                Blur,
+                Remove,
+            }
+            let current = match () {
+                _ if fx.blur_background => Background::Blur,
+                _ if fx.remove_background => Background::Remove,
+                _ => Background::Keep,
+            };
+            let options = vec![
+                (tr("Tal cual", "As is").into(), Background::Keep),
+                (tr("Desenfocar", "Blur").into(), Background::Blur),
+                (tr("Quitar (sin croma)", "Remove (no chroma key)").into(), Background::Remove),
+            ];
+            let editor = editor.clone();
+            let menu = dropdown("fx-background", options, current, false, move |value, _, cx| {
+                editor
+                    .update(cx, |this, cx| {
+                        this.update_effects(
+                            |fx| (fx.blur_background, fx.remove_background) = (value == Background::Blur, value == Background::Remove),
+                            cx,
+                        )
+                    })
+                    .ok();
+            });
+            rows.push(row(
+                tr("Fondo", "Background"),
+                v_flex()
+                    .gap_1()
+                    .child(h_flex().gap_4().child(menu).when(current == Background::Blur, |el| {
+                        el.child(div().flex_1().child(percent_slider(&fields.blur, fx.blur)))
+                    }))
+                    .when(current != Background::Keep, |el| {
+                        el.child(hint(
+                            tr(
+                                "Un modelo de IA te separa del fondo en tu propio ordenador. Va mejor con buena luz y un fondo que no se parezca a tu ropa.",
+                                "An AI model separates you from the background, on this computer. Works best with good light and a background unlike your clothes.",
+                            ),
+                            app,
+                        ))
+                    }),
+                app,
+            ));
+        }
+        let touched = [fx.brightness, fx.contrast, fx.saturation, fx.temperature].iter().any(|v| *v != 0.);
+        let labels = [
+            (tr("Brillo", "Brightness"), fx.brightness),
+            (tr("Contraste", "Contrast"), fx.contrast),
+            (tr("Saturación", "Saturation"), fx.saturation),
+            (tr("Temperatura", "Temperature"), fx.temperature),
+        ];
+        rows.push(row(
+            tr("Imagen", "Picture"),
+            v_flex()
+                .gap_1p5()
+                .children(labels.into_iter().zip(&fields.adjust).map(|((label, value), state)| {
+                    h_flex()
+                        .gap_3()
+                        .child(div().w(px(90.)).flex_none().text_xs().text_color(app.theme().muted_foreground).child(label))
+                        .child(div().flex_1().child(Slider::new(state)))
+                        .child(div().w(px(40.)).flex_none().text_xs().child(format!("{:+.0}", value * 100.).replace("+0", "0")))
+                }))
+                .child(
+                    h_flex()
+                        .gap_4()
+                        .child(
+                            flag("fx-mirror", fx.mirror, cx, |this, on, _, cx| this.update_effects(|fx| fx.mirror = on, cx))
+                                .label(tr("Espejo", "Mirror")),
+                        )
+                        .child(div().flex_1())
+                        .when(touched, |el| {
+                            el.child(
+                                Button::new("fx-reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(tr("Restablecer", "Reset"))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        let sliders = this.effects.as_ref().map(|f| f.adjust.clone());
+                                        for slider in sliders.into_iter().flatten() {
+                                            slider.update(cx, |state, cx| state.set_value(0., window, cx));
+                                        }
+                                        this.apply(window, cx);
+                                    })),
+                            )
+                        }),
+                ),
+            app,
+        ));
+        let looks = Look::ALL.map(|v| (v.label().into(), v)).to_vec();
+        rows.push(row(
+            tr("Filtro", "Filter"),
+            h_flex().child(dropdown("fx-look", looks, fx.look, false, move |look, _, cx| {
+                editor.update(cx, |this, cx| this.update_effects(|fx| fx.look = look, cx)).ok();
+            })),
+            app,
+        ));
         rows
     }
 
@@ -2113,14 +2247,22 @@ pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Cont
     // Sin repetirse cuando la fuente se llama como su tipo.
     let kind = source.kind.type_label();
     let title = if source.name == kind { source.name.clone() } else { format!("{kind} · {}", source.name) };
+    let on_the_right = source.x + source.w / 2. > m.canvas().0 as f32 / 2.;
     let entity = cx.new(|cx| SourceEditor::new(m, id, source, main, window, cx));
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.
     let body = cx.new(|_| super::measured::Measured::new(entity));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        const WIDTH: f32 = 520.;
+        // A un lado del preview y sin oscurecerlo, para ver los cambios mientras se
+        // hacen: al contrario de donde está la fuente.
+        let aside = ((f32::from(super::main_view::content_size(window).width) - WIDTH) / 2. - 16.).max(0.);
         dialog
             .title(title.clone())
-            .w(px(520.))
-            .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
+            .w(px(WIDTH))
+            .overlay(false)
+            .left(px(if on_the_right { -aside } else { aside }))
+            // El hueco es para la barra de desplazamiento, que flota encima.
+            .child(div().max_h(px(560.)).pr(px(14.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
     });
 }

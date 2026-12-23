@@ -1090,3 +1090,56 @@ fn records_the_version_that_opened_the_profile(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| assert!(!window.has_active_dialog(cx))).unwrap();
     main.update(cx, |m, _| m.engine.shutdown());
 }
+
+/// Los avisos con pregunta se pintan enteros y se contestan con ratón o teclado.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn prompts_answer_to_keys_and_clicks(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, PromptButton, PromptLevel, VisualTestContext};
+    let (handle, main) = open(cx);
+    cx.update(super::prompt::install);
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let long = "Un aviso bastante largo que tiene que partirse en varias líneas sin salirse de la caja por la derecha";
+    let mut ask = |cx: &mut VisualTestContext, answer: &dyn Fn(&mut VisualTestContext)| {
+        let mut reply = cx.update(|window, cx| {
+            let actions = [PromptButton::new("Seguir"), PromptButton::cancel("Cancelar")];
+            window.prompt(PromptLevel::Warning, "¿Seguro?", Some(long), &actions, cx)
+        });
+        cx.update(|window, cx| frame(window, cx));
+        answer(cx);
+        cx.run_until_parked();
+        assert!(!cx.update(|window, _| window.has_active_prompt()), "se cierra al contestar");
+        reply.try_recv().unwrap()
+    };
+    assert_eq!(ask(&mut cx, &|cx| cx.simulate_keystrokes("escape")), Some(1));
+    assert_eq!(ask(&mut cx, &|cx| cx.simulate_keystrokes("enter")), Some(0));
+    let click = |cx: &mut VisualTestContext| {
+        let (card, button) = (cx.debug_bounds("prompt").unwrap(), cx.debug_bounds("prompt-0").unwrap());
+        assert!(button.right() <= card.right() && button.bottom() <= card.bottom());
+        cx.simulate_click(button.center(), Modifiers::default());
+    };
+    assert_eq!(ask(&mut cx, &click), Some(0));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// El editor de una fuente se cierra con Escape.
+#[gpui_kit::test]
+fn escape_closes_the_source_editor(cx: &mut TestAppContext) {
+    use gpui_kit::VisualTestContext;
+    let (handle, main) = open(cx);
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| {
+        main.update(cx, |m, cx| {
+            m.add_source("Vídeo".into(), SourceKind::Video { path: "/no/existe.mp4".into(), looping: true, muted: true }, cx);
+            let id = m.config.active_scene().sources[0].id;
+            dialogs::edit_source(m, id, window, cx);
+        });
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}

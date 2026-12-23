@@ -1081,6 +1081,51 @@ pub struct Effects {
     pub border_width: f32,
     pub border_rgb: u32,
     pub shadow: bool,
+    /// Desenfoca lo que hay detrás de la persona en vez de quitarlo (Linux).
+    pub blur_background: bool,
+    /// Cuánto se desenfoca (0–1).
+    pub blur: f32,
+    /// Como en un espejo: la izquierda a la derecha (Linux, como lo que sigue).
+    pub mirror: bool,
+    /// De -1 a 1; 0 = sin tocar.
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    /// Hacia el azul (-1) o el naranja (1).
+    pub temperature: f32,
+    pub look: Look,
+}
+
+/// Aspecto con estilo de una fuente.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Look {
+    #[default]
+    None,
+    BlackWhite,
+    Sepia,
+    Vhs,
+    Pixel,
+    Glitch,
+}
+
+impl Look {
+    pub const ALL: [Look; 6] = [Look::None, Look::BlackWhite, Look::Sepia, Look::Vhs, Look::Pixel, Look::Glitch];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Look::None => tr("Ninguno", "None"),
+            Look::BlackWhite => tr("Blanco y negro", "Black and white"),
+            Look::Sepia => tr("Sepia", "Sepia"),
+            Look::Vhs => "VHS",
+            Look::Pixel => tr("Píxel", "Pixel"),
+            Look::Glitch => "Glitch",
+        }
+    }
+
+    /// Se mueve solo: hay que volver a pintarlo aunque la imagen no cambie.
+    pub fn is_animated(self) -> bool {
+        matches!(self, Look::Vhs | Look::Glitch)
+    }
 }
 
 impl Default for Effects {
@@ -1094,6 +1139,14 @@ impl Default for Effects {
             border_width: 0.0,
             border_rgb: 0xFFFFFF,
             shadow: false,
+            blur_background: false,
+            blur: 0.5,
+            mirror: false,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            temperature: 0.0,
+            look: Look::None,
         }
     }
 }
@@ -1103,6 +1156,10 @@ impl Effects {
         *self == Effects::default()
     }
 
+    /// Hay que separar a la persona del fondo.
+    pub fn needs_cutout(&self) -> bool {
+        self.remove_background || self.blur_background
+    }
 }
 
 /// Posición, tamaño, recorte y visibilidad de una fuente en un lienzo.
@@ -1416,7 +1473,8 @@ impl SourceKind {
 
     /// Quitar el fondo sólo tiene sentido con una persona delante de la cámara.
     pub fn supports_background_removal(&self) -> bool {
-        matches!(self, SourceKind::Camera { .. } | SourceKind::Video { .. })
+        // En Linux, de momento, sólo la cámara.
+        matches!(self, SourceKind::Camera { .. }) || (!cfg!(target_os = "linux") && matches!(self, SourceKind::Video { .. }))
     }
 
     pub fn type_label(&self) -> &'static str {
@@ -2279,6 +2337,11 @@ impl Config {
                 }
                 source.effects.radius = finite_clamp(source.effects.radius, effects.radius, 0.0, 8192.0);
                 source.effects.border_width = finite_clamp(source.effects.border_width, effects.border_width, 0.0, 512.0);
+                source.effects.blur = finite_clamp(source.effects.blur, effects.blur, 0.0, 1.0);
+                let fx = &mut source.effects;
+                for v in [&mut fx.brightness, &mut fx.contrast, &mut fx.saturation, &mut fx.temperature] {
+                    *v = finite_clamp(*v, 0.0, -1.0, 1.0);
+                }
                 match &mut source.kind {
                     SourceKind::Text { size, .. } => *size = finite_clamp(*size, 48.0, 4.0, 2000.0),
                     SourceKind::Chat(style) => style.size = finite_clamp(style.size, ChatOverlayStyle::SIZE, 8.0, 500.0),

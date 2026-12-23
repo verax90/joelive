@@ -15,35 +15,12 @@
 use super::capture::Frame;
 use super::core::Frames;
 use super::sys::PixelBuffer;
-use crate::config::{Canvas, Scene, SourceKind, TransitionKind, contain};
+use crate::config::{Canvas, Effects, Mask, Scene, SourceKind, TransitionKind, contain};
 use anyhow::{Context, Result, anyhow};
 use std::sync::Arc;
 use std::collections::HashMap;
 
-const SHADER: &str = r#"
-struct U { dst: vec4<f32>, uv: vec4<f32>, color: vec4<f32> };
-@group(0) @binding(0) var<uniform> u: U;
-@group(1) @binding(0) var t: texture_2d<f32>;
-@group(1) @binding(1) var s: sampler;
-
-struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-
-@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
-    var corners = array<vec2<f32>, 6>(
-        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
-        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
-    );
-    let c = corners[i];
-    var o: V;
-    o.pos = vec4(mix(u.dst.x, u.dst.z, c.x), mix(u.dst.y, u.dst.w, c.y), 0.0, 1.0);
-    o.uv = vec2(mix(u.uv.x, u.uv.z, c.x), mix(u.uv.y, u.uv.w, c.y));
-    return o;
-}
-
-@fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    return textureSample(t, s, v.uv) * u.color;
-}
-"#;
+const SHADER: &str = include_str!("compositor.wgsl");
 
 /// Uniformes de un rectángulo: destino en NDC, región de la textura y tinte
 /// (premultiplicado). Cada uno ocupa un hueco alineado del búfer.
@@ -53,11 +30,30 @@ struct Quad {
     dst: [f32; 4],
     uv: [f32; 4],
     color: [f32; 4],
+    fx: Fx,
+}
+
+/// Efectos de un rectángulo, tal como los lee `compositor.wgsl`. En cero, la
+/// imagen sin más.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Fx {
+    /// Ancho y alto en píxeles de lienzo, radio de las esquinas y grosor del borde.
+    shape: [f32; 4],
+    /// Color del borde (su alfa no se usa).
+    border: [f32; 4],
+    /// Brillo, contraste, saturación y temperatura.
+    adjust: [f32; 4],
+    /// Modo (0 sin efectos, 1 con ellos, 2 sombra de la forma, 3 sombra de la
+    /// silueta), aspecto (`Look`), segundos y lo que se difumina la sombra.
+    mode: [f32; 4],
 }
 
 impl Quad {
     fn bytes(&self) -> Vec<u8> {
-        self.dst.iter().chain(&self.uv).chain(&self.color).flat_map(|v| v.to_le_bytes()).collect()
+        let fx = &self.fx;
+        let floats = [self.dst, self.uv, self.color, fx.shape, fx.border, fx.adjust, fx.mode];
+        floats.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
     }
 }
 
@@ -78,6 +74,8 @@ enum TexKey {
     Camera(String),
     /// La cámara sin el fondo.
     Cutout(String),
+    /// Su fondo, desenfocado.
+    Backdrop(String),
     Video(u64),
     Image(String),
     Text(String, u32, u32),
@@ -233,6 +231,7 @@ pub struct GpuCompositor {
     /// El lienzo reducido al tamaño del preview.
     small: Option<(wgpu::TextureView, Readback)>,
     writes: std::cell::Cell<u64>,
+    started: std::time::Instant,
     last: Option<Signature>,
     last_read: Composed,
     textures: HashMap<TexKey, Option<Tex>>,
@@ -394,6 +393,7 @@ impl GpuCompositor {
             target: None,
             small: None,
             writes: Default::default(),
+            started: std::time::Instant::now(),
             last: None,
             last_read: Composed::default(),
             textures: HashMap::new(),
@@ -612,7 +612,7 @@ impl GpuCompositor {
                 let tex = self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba);
                 self.textures.insert(key.clone(), Some(tex));
             }
-            quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [opacity; 4] }, key));
+            quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [opacity; 4], fx: Fx::default() }, key));
             let pad = (style.size * 0.6).round();
             (x, y, w, h) = (x + pad, y + pad, w - pad * 2.0, h - pad * 2.0);
         }
@@ -642,7 +642,7 @@ impl GpuCompositor {
             return;
         }
         let dst = ndc((x, top + from, iw, to - from), cw, ch);
-        quads.push((Quad { dst, uv: [0.0, from / ih, 1.0, to / ih], color: [opacity; 4] }, feed.key.clone()));
+        quads.push((Quad { dst, uv: [0.0, from / ih, 1.0, to / ih], color: [opacity; 4], fx: Fx::default() }, feed.key.clone()));
     }
 
     /// El rótulo, pegado abajo a la izquierda de su caja: entra deslizándose
@@ -672,7 +672,7 @@ impl GpuCompositor {
         let x = layout.x - (1.0 - shown) * (layout.x + w + 40.0);
         let y = layout.y + layout.h - h;
         let alpha = opacity * (progress * 2.0).min(1.0);
-        quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, TexKey::Third(id)));
+        quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4], fx: Fx::default() }, TexKey::Third(id)));
     }
 
     /// Textura de algo que cambia a menudo (cuenta atrás, chat): se guardan las últimas.
@@ -691,6 +691,11 @@ impl GpuCompositor {
     }
 
     /// Un rectángulo por fuente visible de `scene` (prepara sus texturas).
+    /// Para los aspectos que se mueven solos (no crece sin fin: perdería precisión).
+    fn seconds(&self) -> f32 {
+        (self.started.elapsed().as_secs_f64() % 600.0) as f32
+    }
+
     fn scene_quads(&mut self, scene: &Scene, canvas: Canvas, width: u32, height: u32, frames: &Frames) -> Vec<(Quad, TexKey)> {
         let has_screen = frames.screen.is_some();
         let mut quads: Vec<(Quad, TexKey)> = Vec::new();
@@ -711,14 +716,14 @@ impl GpuCompositor {
                 SourceKind::Color { rgb } => {
                     let c = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0 * opacity;
                     let color = [c(16), c(8), c(0), opacity];
-                    quads.push((Quad { dst: ndc(rect, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
+                    quads.push((Quad { dst: ndc(rect, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color, fx: Fx::default() }, TexKey::White));
                     continue;
                 }
                 SourceKind::Replay(_) => {
                     let (Some((_, shown)), Some(Some(tex))) = (&frames.replay, self.textures.get(&TexKey::Replay)) else { continue };
                     let (fit, _) = contain(rect, (tex.width as f32, tex.height as f32));
                     let color = [opacity * shown; 4];
-                    quads.push((Quad { dst: ndc(fit, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::Replay));
+                    quads.push((Quad { dst: ndc(fit, cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color, fx: Fx::default() }, TexKey::Replay));
                     continue;
                 }
                 SourceKind::Visualizer(v) => {
@@ -728,7 +733,7 @@ impl GpuCompositor {
                 }
                 SourceKind::Display { .. } | SourceKind::Window { .. } if has_screen => TexKey::Screen,
                 // Sin el fondo en cuanto hay recorte (hasta entonces, la cámara tal cual).
-                SourceKind::Camera { device_id } if source.effects.remove_background && frames.cutouts.contains_key(device_id) => {
+                SourceKind::Camera { device_id } if source.effects.needs_cutout() && frames.cutouts.contains_key(device_id) => {
                     TexKey::Cutout(device_id.clone())
                 }
                 SourceKind::Camera { device_id } if frames.cameras.contains_key(device_id) => TexKey::Camera(device_id.clone()),
@@ -765,7 +770,7 @@ impl GpuCompositor {
                     }
                     let y = y + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
                     let alpha = opacity * shown.pose.opacity;
-                    quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, key));
+                    quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4], fx: Fx::default() }, key));
                     continue;
                 }
                 SourceKind::ChatFeed(style) => {
@@ -783,7 +788,7 @@ impl GpuCompositor {
                     let x = layout.x + (layout.w - w) / 2.0;
                     let y = layout.y + (layout.h - h) / 2.0 + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
                     let alpha = opacity * shown.pose.opacity;
-                    quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4] }, key));
+                    quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4], fx: Fx::default() }, key));
                     continue;
                 }
                 _ => continue,
@@ -793,7 +798,17 @@ impl GpuCompositor {
             self.native_sizes.insert(source.id, native);
             let (fit, _) = contain(rect, layout.crop.visible(native));
             let uv = layout.crop.uv(native);
-            quads.push((Quad { dst: ndc(fit, cw, ch), uv, color: [opacity; 4] }, key));
+            // Con el fondo desenfocado: primero el fondo y encima la persona.
+            if source.effects.blur_background
+                && let TexKey::Cutout(id) = &key
+                && self.textures.get(&TexKey::Backdrop(id.clone())).is_some_and(|t| t.is_some())
+            {
+                let fx = Effects { shadow: false, ..source.effects.clone() };
+                effect_quads(&source.effects, fit, uv, opacity, self.seconds(), TexKey::Backdrop(id.clone()), (cw, ch), &mut quads);
+                effect_quads(&fx, fit, uv, opacity, self.seconds(), key, (cw, ch), &mut quads);
+                continue;
+            }
+            effect_quads(&source.effects, fit, uv, opacity, self.seconds(), key, (cw, ch), &mut quads);
         }
         quads
     }
@@ -814,7 +829,11 @@ impl GpuCompositor {
             self.update_frame(TexKey::Camera(id.clone()), frame);
         }
         for (id, frame) in &frames.cutouts {
-            self.update_frame(TexKey::Cutout(id.clone()), frame);
+            self.update_frame(TexKey::Cutout(id.clone()), &frame.person);
+            match &frame.background {
+                Some(background) => self.update_frame(TexKey::Backdrop(id.clone()), background),
+                None => drop(self.textures.remove(&TexKey::Backdrop(id.clone()))),
+            }
         }
         self.textures.retain(|key, _| !matches!(key, TexKey::Video(id) if !frames.videos.contains_key(id)));
         for (id, frame) in &frames.videos {
@@ -837,13 +856,13 @@ impl GpuCompositor {
                 let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
                 let mut quads = self.scene_quads(shown, canvas, width, height, frames);
                 let black = 1.0 - opacity;
-                quads.push((Quad { dst: full, uv: whole, color: [0.0, 0.0, 0.0, black] }, TexKey::White));
+                quads.push((Quad { dst: full, uv: whole, color: [0.0, 0.0, 0.0, black], fx: Fx::default() }, TexKey::White));
                 (Vec::new(), quads)
             }
             Some((from, t, _)) => {
                 let incoming = self.scene_quads(scene, canvas, width, height, frames);
                 let mut quads = self.scene_quads(from, canvas, width, height, frames);
-                quads.push((Quad { dst: full, uv: whole, color: [ease(t); 4] }, TexKey::Incoming));
+                quads.push((Quad { dst: full, uv: whole, color: [ease(t); 4], fx: Fx::default() }, TexKey::Incoming));
                 (incoming, quads)
             }
         };
@@ -851,7 +870,7 @@ impl GpuCompositor {
         let split = incoming.len();
         let quads: Vec<(Quad, TexKey)> = incoming.into_iter().chain(quads).collect();
         // El último rectángulo no es de la escena: lleva el lienzo al preview.
-        let to_preview = Quad { dst: full, uv: whole, color: [1.0; 4] };
+        let to_preview = Quad { dst: full, uv: whole, color: [1.0; 4], fx: Fx::default() };
         let mut bytes = vec![0u8; (self.uniform_stride * (quads.len() as u64 + 1)) as usize];
         for (i, quad) in quads.iter().map(|(quad, _)| quad).chain([&to_preview]).enumerate() {
             let at = i * self.uniform_stride as usize;
@@ -974,8 +993,56 @@ fn visualizer_quads(
         };
         let left = x + i as f32 * step + (step - bar_w) / 2.0;
         let color = [mix(16), mix(8), mix(0), opacity];
-        quads.push((Quad { dst: ndc((left, top, bar_w, bar_h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color }, TexKey::White));
+        quads.push((Quad { dst: ndc((left, top, bar_w, bar_h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color, fx: Fx::default() }, TexKey::White));
     }
+}
+
+/// La imagen de una fuente con sus efectos, y debajo su sombra.
+#[allow(clippy::too_many_arguments)]
+fn effect_quads(
+    effects: &Effects, (x, y, w, h): (f32, f32, f32, f32), uv: [f32; 4], opacity: f32, seconds: f32, key: TexKey, (cw, ch): (f32, f32),
+    quads: &mut Vec<(Quad, TexKey)>,
+) {
+    let plain = Effects { remove_background: false, blur_background: false, ..effects.clone() };
+    if plain == (Effects { blur: plain.blur, fast_cutout: plain.fast_cutout, ..Effects::default() }) || w < 1.0 || h < 1.0 {
+        quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv, color: [opacity; 4], fx: Fx::default() }, key));
+        return;
+    }
+    let [mut u0, mut v0, mut u1, mut v1] = uv;
+    let (mut x, mut y, mut w, mut h) = (x, y, w, h);
+    let mut radius = 0.0;
+    match effects.mask {
+        Mask::None => {}
+        Mask::Rounded => radius = effects.radius.clamp(0.0, w.min(h) / 2.0),
+        // Un círculo de verdad, en el centro de la imagen.
+        Mask::Circle => {
+            let d = w.min(h);
+            let (du, dv) = ((u1 - u0) * (1.0 - d / w) / 2.0, (v1 - v0) * (1.0 - d / h) / 2.0);
+            (u0, u1, v0, v1) = (u0 + du, u1 - du, v0 + dv, v1 - dv);
+            (x, y) = (x + (w - d) / 2.0, y + (h - d) / 2.0);
+            (w, h, radius) = (d, d, d / 2.0);
+        }
+    }
+    if effects.mirror {
+        (u0, u1) = (u1, u0);
+    }
+    let uv = [u0, v0, u1, v1];
+    let channel = |shift: u32| ((effects.border_rgb >> shift) & 0xFF) as f32 / 255.0;
+    let fx = Fx {
+        shape: [w, h, radius, effects.border_width.clamp(0.0, w.min(h) / 2.0)],
+        border: [channel(16), channel(8), channel(0), 1.0],
+        adjust: [effects.brightness, effects.contrast, effects.saturation, effects.temperature],
+        mode: [1.0, effects.look as u8 as f32, if effects.look.is_animated() { seconds } else { 0.0 }, 0.0],
+    };
+    if effects.shadow {
+        let blur = (w.min(h) * 0.05).clamp(6.0, 48.0);
+        // Lo que tiene transparencia proyecta su silueta; lo demás, su forma.
+        let outline = effects.mask == Mask::None && matches!(key, TexKey::Cutout(_) | TexKey::Image(_));
+        let grown = (x - blur * 1.5, y - blur * 1.5 + blur * 0.45, w + blur * 3.0, h + blur * 3.0);
+        let shadow = Fx { mode: [if outline { 3.0 } else { 2.0 }, 0.0, 0.0, blur], ..fx };
+        quads.push((Quad { dst: ndc(grown, cw, ch), uv, color: [opacity * 0.55; 4], fx: shadow }, key.clone()));
+    }
+    quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv, color: [opacity; 4], fx }, key));
 }
 
 fn begin_pass<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'a> {
@@ -1183,6 +1250,7 @@ impl Feed {
 mod tests {
     use super::*;
     use crate::config::{Crop, Source};
+    use super::super::segment::Cutout;
 
     /// Color de fondo, imagen con transparencia recortada y texto: comprueba
     /// píxeles concretos y deja el lienzo en `JOELIVE_TEST_PNG` si se pide.
@@ -1543,7 +1611,7 @@ mod tests {
         scene.sources.push(camera);
         let mut frames = Frames::default();
         frames.cameras.insert("cam".into(), solid([0, 0, 255, 255]));
-        frames.cutouts.insert("cam".into(), solid([0, 0, 0, 0]));
+        frames.cutouts.insert("cam".into(), Cutout { person: solid([0, 0, 0, 0]), background: Some(solid([255, 0, 0, 255])) });
         let green_at_center = |out: &[u8]| {
             let at = ((18 * w + 32) * 4) as usize;
             out[at + 1] > 200 && out[at + 2] < 50
@@ -1553,6 +1621,65 @@ mod tests {
         scene.sources[1].effects.remove_background = true;
         let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
         assert!(green_at_center(&out), "con el efecto, se ve lo de debajo");
+        scene.sources[1].effects.blur_background = true;
+        let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+        assert!(out[((18 * w + 32) * 4) as usize] > 200, "al desenfocar, detrás de la persona sale su fondo");
+    }
+
+    /// Cada efecto se ve en el lienzo.
+    #[test]
+    fn source_effects_change_the_picture() {
+        use crate::config::Look;
+        let Ok(mut gpu) = GpuCompositor::new() else { return };
+        let (w, h) = (320u32, 180u32);
+        // Mitad izquierda azul oscuro y mitad derecha naranja.
+        let bgra: Vec<u8> = (0..160 * 90).flat_map(|i| if i % 160 < 80 { [120, 40, 20, 255] } else { [30, 130, 220, 255] }).collect();
+        let frame = super::super::capture::Frame { width: 160, height: 90, bgra: Arc::new(bgra) };
+        let mut camera = Source::new("cámara", SourceKind::Camera { device_id: "cam".into() }, (w, h));
+        (camera.x, camera.y, camera.w, camera.h) = (80.0, 45.0, 160.0, 90.0);
+        let mut frames = Frames::default();
+        frames.cameras.insert("cam".into(), frame);
+        let mut draw = |edit: &dyn Fn(&mut Effects)| {
+            let mut scene = Scene::new("s");
+            scene.sources.push(Source::new("fondo", SourceKind::Color { rgb: 0x00FF00 }, (w, h)));
+            let mut camera = camera.clone();
+            edit(&mut camera.effects);
+            scene.sources.push(camera);
+            let out = gpu.pixels(&scene, None, Canvas::Main, w, h, &frames).unwrap();
+            move |x: u32, y: u32| -> [i32; 3] {
+                let at = ((y * w + x) * 4) as usize;
+                // RGB.
+                [out[at + 2], out[at + 1], out[at]].map(i32::from)
+            }
+        };
+        let (blue, orange, green) = ([20, 40, 120], [220, 130, 30], [0, 255, 0]);
+        let near = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 6);
+        let plain = draw(&|_| {});
+        assert!(near(plain(100, 90), blue) && near(plain(220, 90), orange) && near(plain(82, 47), blue));
+        let mirror = draw(&|fx| fx.mirror = true);
+        assert!(near(mirror(100, 90), orange) && near(mirror(220, 90), blue));
+        // El círculo mide 90 de alto, en el centro: sus lados y esquinas dejan ver el fondo.
+        let circle = draw(&|fx| fx.mask = Mask::Circle);
+        assert!(near(circle(90, 90), green) && near(circle(118, 48), green) && near(circle(140, 90), blue));
+        let rounded = draw(&|fx| (fx.mask, fx.radius) = (Mask::Rounded, 30.0));
+        assert!(near(rounded(82, 47), green) && near(rounded(82, 90), blue));
+        let border = draw(&|fx| (fx.border_width, fx.border_rgb) = (8.0, 0xFF00FF));
+        assert!(near(border(84, 90), [255, 0, 255]) && near(border(100, 90), blue));
+        let shadow = draw(&|fx| fx.shadow = true);
+        assert!(shadow(160, 139)[1] < 200 && near(shadow(100, 90), blue) && near(shadow(10, 10), green));
+        let bright = draw(&|fx| fx.brightness = 0.6);
+        assert!(bright(100, 90)[2] > 150, "{:?}", bright(100, 90));
+        let flat = draw(&|fx| fx.saturation = -1.0);
+        let gray = |c: [i32; 3]| (c[0] - c[1]).abs() <= 2 && (c[1] - c[2]).abs() <= 2;
+        assert!(gray(flat(220, 90)));
+        let warm = draw(&|fx| fx.temperature = 1.0);
+        assert!(warm(100, 90)[2] < 110 && warm(100, 90)[0] > 21);
+        assert!(gray(draw(&|fx| fx.look = Look::BlackWhite)(220, 90)));
+        for look in Look::ALL.into_iter().skip(1) {
+            let styled = draw(&|fx| fx.look = look);
+            assert!((80..240).step_by(5).any(|x| !near(styled(x, 90), plain(x, 90))), "{look:?} no cambia nada");
+            assert!(near(styled(70, 90), green), "{look:?} se sale de la fuente");
+        }
     }
 
     /// Sin cambios no se vuelve a leer nada, y el preview sale a su tamaño.

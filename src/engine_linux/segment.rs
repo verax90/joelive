@@ -112,10 +112,92 @@ pub fn cut_out(frame: &Frame, mask: &[f32]) -> Frame {
     Frame { width: fw, height: fh, bgra: Arc::new(out) }
 }
 
+/// Tamaño del fondo desenfocado: tan borroso, no hace falta más.
+const BLUR_W: usize = 240;
+const BLUR_H: usize = 136;
+
+/// Lo que hay detrás de la persona, desenfocado (`strength` de 0 a 1). Los
+/// píxeles cuentan por lo que tienen de fondo: así no queda alrededor de la
+/// persona un halo de su propio color.
+pub fn blurred_background(frame: &Frame, mask: &[f32], strength: f32) -> Frame {
+    // Color por peso, y peso.
+    let mut cells = vec![[0f32; 4]; BLUR_W * BLUR_H];
+    for y in 0..BLUR_H {
+        let my = y * MASK_H / BLUR_H;
+        for x in 0..BLUR_W {
+            let weight = (1.0 - mask[my * MASK_W + x * MASK_W / BLUR_W]).clamp(0.0, 1.0).powi(2) + 0.001;
+            let mut sum = [0f32; 3];
+            const TAPS: usize = 3;
+            for ty in 0..TAPS {
+                let sy = ((y * TAPS + ty) * 2 + 1) * frame.height / (2 * TAPS * BLUR_H);
+                for tx in 0..TAPS {
+                    let sx = ((x * TAPS + tx) * 2 + 1) * frame.width / (2 * TAPS * BLUR_W);
+                    let at = (sy * frame.width + sx) * 4;
+                    for c in 0..3 {
+                        sum[c] += f32::from(frame.bgra[at + c]);
+                    }
+                }
+            }
+            let k = weight / (TAPS * TAPS) as f32;
+            cells[y * BLUR_W + x] = [sum[0] * k, sum[1] * k, sum[2] * k, weight];
+        }
+    }
+    // Tres medias móviles seguidas se parecen mucho a un desenfoque gaussiano.
+    let radius = (1.0 + strength.clamp(0.0, 1.0) * 9.0).round() as usize;
+    let mut line = vec![[0f32; 4]; BLUR_W.max(BLUR_H)];
+    for _ in 0..3 {
+        for y in 0..BLUR_H {
+            box_blur(&mut cells, y * BLUR_W, 1, BLUR_W, radius, &mut line);
+        }
+        for x in 0..BLUR_W {
+            box_blur(&mut cells, x, BLUR_W, BLUR_H, radius, &mut line);
+        }
+    }
+    let mut out = Vec::with_capacity(BLUR_W * BLUR_H * 4);
+    for [b, g, r, weight] in cells {
+        out.extend([b, g, r].map(|v| (v / weight.max(1e-6)).round().clamp(0.0, 255.0) as u8));
+        out.push(255);
+    }
+    Frame { width: BLUR_W, height: BLUR_H, bgra: Arc::new(out) }
+}
+
+/// Media móvil de una fila o columna (`len` celdas cada `step` desde `start`).
+fn box_blur(cells: &mut [[f32; 4]], start: usize, step: usize, len: usize, radius: usize, line: &mut [[f32; 4]]) {
+    for (i, cell) in line[..len].iter_mut().enumerate() {
+        *cell = cells[start + i * step];
+    }
+    let at = |i: isize| line[i.clamp(0, len as isize - 1) as usize];
+    let r = radius as isize;
+    let mut sum = [0f32; 4];
+    for i in -r..=r {
+        let v = at(i);
+        for c in 0..4 {
+            sum[c] += v[c];
+        }
+    }
+    let k = 1.0 / (2 * radius + 1) as f32;
+    for i in 0..len {
+        cells[start + i * step] = sum.map(|v| v * k);
+        let (enter, leave) = (at(i as isize + r + 1), at(i as isize - r));
+        for c in 0..4 {
+            sum[c] += enter[c] - leave[c];
+        }
+    }
+}
+
+/// La persona recortada y, si se pide, el fondo desenfocado del mismo fotograma.
+#[derive(Clone)]
+pub struct Cutout {
+    pub person: Frame,
+    pub background: Option<Frame>,
+}
+
 /// Un hilo por cámara con «Quitar el fondo»: recorta cada fotograma nuevo y
 /// deja el último recorte listo para el compositor. Se para al soltarlo.
 pub struct Cutter {
-    latest: Arc<parking_lot::Mutex<Option<Frame>>>,
+    latest: Arc<parking_lot::Mutex<Option<Cutout>>>,
+    /// Cuánto desenfocar el fondo; `None`, no hace falta.
+    blur: Arc<parking_lot::Mutex<Option<f32>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -125,7 +207,8 @@ impl Cutter {
         let latest = Arc::new(parking_lot::Mutex::new(None));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut segmenter = Segmenter::new()?;
-        let (out, stopped) = (latest.clone(), stop.clone());
+        let blur: Arc<parking_lot::Mutex<Option<f32>>> = Arc::default();
+        let (out, stopped, wanted) = (latest.clone(), stop.clone(), blur.clone());
         std::thread::Builder::new().name(format!("joelive-cutout-{name}")).spawn(move || {
             let mut last: Option<Arc<Vec<u8>>> = None;
             while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
@@ -136,7 +219,12 @@ impl Cutter {
                 };
                 last = Some(frame.bgra.clone());
                 match segmenter.mask(&frame) {
-                    Ok(mask) => *out.lock() = Some(cut_out(&frame, &mask)),
+                    Ok(mask) => {
+                        let strength = *wanted.lock();
+                        let background = strength.map(|strength| blurred_background(&frame, &mask, strength));
+                        let person = cut_out(&frame, &mask);
+                        *out.lock() = Some(Cutout { person, background });
+                    }
                     Err(e) => {
                         log::warn!("Recorte del fondo: {e:#}");
                         return;
@@ -144,10 +232,14 @@ impl Cutter {
                 }
             }
         })?;
-        Ok(Self { latest, stop })
+        Ok(Self { latest, blur, stop })
     }
 
-    pub fn latest(&self) -> Option<Frame> {
+    pub fn set_blur(&self, blur: Option<f32>) {
+        *self.blur.lock() = blur;
+    }
+
+    pub fn latest(&self) -> Option<Cutout> {
         self.latest.lock().clone()
     }
 }
@@ -170,6 +262,27 @@ mod tests {
             }
         }
         Frame { width: w, height: h, bgra: Arc::new(bgra) }
+    }
+
+    /// El fondo se desenfoca sin que se le pegue el color de la persona.
+    #[test]
+    fn background_blur_ignores_the_person() {
+        // Persona roja en el centro sobre un fondo gris.
+        let person = |x: usize, w: usize| (w * 3 / 8..w * 5 / 8).contains(&x);
+        let image = frame(1280, 720, |x, _| if person(x, 1280) { [0, 0, 255, 255] } else { [100, 100, 100, 255] });
+        let mask: Vec<f32> = (0..MASK_W * MASK_H).map(|i| if person(i % MASK_W, MASK_W) { 1.0 } else { 0.0 }).collect();
+        let t = std::time::Instant::now();
+        let out = blurred_background(&image, &mask, 1.0);
+        eprintln!("fondo desenfocado: {:?}", t.elapsed());
+        let px = |x: usize| &out.bgra[((BLUR_H / 2) * BLUR_W + x) * 4..][..4];
+        // Justo fuera de la persona, el fondo sigue siendo gris.
+        let edge = px(BLUR_W * 3 / 8 - 3);
+        assert!(edge[2].abs_diff(100) < 12 && edge[0].abs_diff(100) < 12, "{edge:?}");
+        // Y una raya fina del fondo se difumina.
+        let stripe = frame(1280, 720, |x, _| if (200..216).contains(&x) { [255; 4] } else { [0, 0, 0, 255] });
+        let out = blurred_background(&stripe, &vec![0.0; MASK_W * MASK_H], 0.5);
+        let peak = (0..BLUR_W).map(|x| out.bgra[((BLUR_H / 2) * BLUR_W + x) * 4]).max().unwrap();
+        assert!((5..120).contains(&peak), "{peak}");
     }
 
     /// El modelo carga y responde rápido; sin persona (una pared lisa) casi todo es fondo.
@@ -202,9 +315,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let out = cutter.latest().expect("recorte");
-        assert_eq!((out.width, out.height), (640, 360));
+        assert_eq!((out.person.width, out.person.height), (640, 360));
         // Una pared lisa: transparente.
-        assert!(out.bgra.chunks(4).filter(|p| p[3] > 128).count() < 640 * 360 / 20);
+        assert!(out.person.bgra.chunks(4).filter(|p| p[3] > 128).count() < 640 * 360 / 20);
     }
 
     /// Para mirar el recorte de una foto: JOELIVE_TEST_CUTOUT=foto.jpg escribe
