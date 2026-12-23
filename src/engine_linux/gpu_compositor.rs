@@ -690,12 +690,12 @@ impl GpuCompositor {
         key
     }
 
-    /// Un rectángulo por fuente visible de `scene` (prepara sus texturas).
     /// Para los aspectos que se mueven solos (no crece sin fin: perdería precisión).
     fn seconds(&self) -> f32 {
         (self.started.elapsed().as_secs_f64() % 600.0) as f32
     }
 
+    /// Un rectángulo por fuente visible de `scene` (prepara sus texturas).
     fn scene_quads(&mut self, scene: &Scene, canvas: Canvas, width: u32, height: u32, frames: &Frames) -> Vec<(Quad, TexKey)> {
         let has_screen = frames.screen.is_some();
         let mut quads: Vec<(Quad, TexKey)> = Vec::new();

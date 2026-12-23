@@ -1166,6 +1166,22 @@ impl MainView {
         self.scene_changed(cx);
     }
 
+    /// Añade una escena ya montada y la abre; en directo no se cambia sola.
+    #[cfg(target_os = "linux")]
+    pub fn add_template(&mut self, template: crate::scene_templates::SceneTemplate, cx: &mut Context<Self>) {
+        let mut scene = template.build(&self.config);
+        let taken = |name: &str| self.config.scenes.iter().any(|s| s.name == name);
+        if let Some(n) = taken(&scene.name).then(|| (2..).find(|n| !taken(&format!("{} {n}", scene.name)))).flatten() {
+            scene.name = format!("{} {n}", scene.name);
+        }
+        if !self.engine.is_streaming() && !self.engine.is_recording() {
+            self.config.active_scene = scene.id;
+            self.selected = None;
+        }
+        self.config.scenes.push(scene);
+        self.scene_changed(cx);
+    }
+
     fn duplicate_scene(&mut self, cx: &mut Context<Self>) {
         let mut copy = self.config.active_scene().clone();
         copy.id = crate::config::new_id();
@@ -3369,6 +3385,24 @@ fn menu_item(
     })
 }
 
+/// «+» de Escenas: una vacía o una ya montada.
+#[cfg(target_os = "linux")]
+fn add_scene_button(main: &Entity<MainView>) -> impl IntoElement {
+    let weak = main.downgrade();
+    tool("scene-add", IconName::Plus, tr("Nueva escena", "New scene")).dropdown_menu(move |menu, _, _| {
+        use crate::scene_templates::SceneTemplate;
+        let menu = menu.item(menu_item(&weak, tr("Escena vacía", "Empty scene"), |m, _, cx| m.add_scene(cx))).separator();
+        SceneTemplate::ALL.into_iter().fold(menu, |menu, template| {
+            menu.item(menu_item(&weak, template.label(), move |m, _, cx| m.add_template(template, cx)))
+        })
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn add_scene_button(main: &Entity<MainView>) -> impl IntoElement {
+    tool("scene-add", IconName::Plus, tr("Nueva escena", "New scene")).on_click(on(main, |m, _: &ClickEvent, _, cx| m.add_scene(cx)))
+}
+
 fn scene_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool, can_delete: bool) -> PopupMenu {
     menu.item(menu_item(main, tr("Copiar escena", "Copy scene"), move |m, window, cx| m.copy_scene(id, window, cx)).action(Box::new(CopyItem)))
         .item(
@@ -3570,7 +3604,7 @@ impl Dock {
         let theme = cx.theme();
         let actions = h_flex()
             .gap_0p5()
-            .child(tool("scene-add", IconName::Plus, tr("Nueva escena", "New scene")).on_click(on(main, |m, _: &ClickEvent, _, cx| m.add_scene(cx))))
+            .child(add_scene_button(main))
             .child(tool("scene-dup", IconName::Copy, tr("Duplicar escena", "Duplicate scene")).on_click(on(main, |m, _: &ClickEvent, _, cx| m.duplicate_scene(cx))))
             .child(
                 tool("scene-rename", AppIcon::Pencil.icon(), tr("Renombrar escena", "Rename scene"))

@@ -1143,3 +1143,20 @@ fn escape_closes_the_source_editor(cx: &mut TestAppContext) {
     assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
+
+/// Las escenas ya montadas se añaden con nombre propio y se abren.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn scene_templates_are_added_and_opened(cx: &mut TestAppContext) {
+    use crate::scene_templates::SceneTemplate;
+    let (_, main) = open(cx);
+    main.update(cx, |m, cx| {
+        let before = m.config.scenes.len();
+        m.add_template(SceneTemplate::Ending, cx);
+        m.add_template(SceneTemplate::Ending, cx);
+        let names: Vec<_> = m.config.scenes[before..].iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names[1], format!("{} 2", names[0]));
+        assert_eq!(m.config.active_scene, m.config.scenes[before + 1].id);
+    });
+    main.update(cx, |m, _| m.engine.shutdown());
+}
