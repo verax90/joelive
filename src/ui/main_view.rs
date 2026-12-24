@@ -3235,7 +3235,7 @@ struct Dock {
     meter_slots: MeterSlots,
     /// Señal en el micrófono y en el audio del sistema, y si el micro llega
     /// saturado, al último repintado.
-    live: (bool, bool, bool),
+    live: (bool, bool, bool, i8),
     /// ⌘ pulsado: las escenas muestran su atajo (⌘1…⌘9).
     scene_hints: bool,
     /// Botón de emisión: cuánto lleva pulsado (ver `Hold`).
@@ -3528,7 +3528,7 @@ impl Dock {
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
-                let live = (m.mic_live, m.system_live, m.mic_clipping);
+                let live = (m.mic_live, m.system_live, m.mic_clipping, m.mic_leveling);
                 if live != this.live {
                     this.live = live;
                     this.notify_panel(DockPanel::Mixer, cx);
@@ -3564,7 +3564,7 @@ impl Dock {
             shown,
             meters,
             meter_slots,
-            live: (false, false, false),
+            live: (false, false, false, 0),
             scene_hints: false,
             hold: Hold::Idle,
             hold_hint: false,
@@ -4337,6 +4337,7 @@ impl Dock {
                        volume: f32,
                        live: bool,
                        clipping: bool,
+                       leveling: i8,
                        slot: usize,
                        slider: &Entity<SliderState>,
                        icons: (Icon, Icon),
@@ -4352,6 +4353,8 @@ impl Dock {
             };
             // Lo que llega recortado del dispositivo no se puede reparar aquí.
             let clipping = enabled && live && clipping;
+            // Con el aviso de saturación no cabe todo: manda el aviso.
+            let leveling = if enabled && live && !muted && !clipping { leveling } else { 0 };
             v_flex()
                 .gap_1p5()
                 .px_3()
@@ -4379,6 +4382,24 @@ impl Dock {
                                                     "The signal is already clipped when it leaves the microphone \
                                                      or the interface. Lower its input gain (or the input volume \
                                                      in System Settings → Sound) until this goes away.",
+                                                ))
+                                                .build(window, cx)
+                                            }),
+                                    )
+                                })
+                                .when(leveling != 0, |el| {
+                                    el.child(
+                                        div()
+                                            .id((id, 3usize))
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("auto {leveling:+}"))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new(tr(
+                                                    "El nivelador está subiendo (+) o bajando (−) tu voz estos \
+                                                     decibelios para que suene siempre igual. Se apaga en Ajustes › Audio.",
+                                                    "The leveler is turning your voice up (+) or down (−) by this many \
+                                                     decibels so it always sounds the same. Turn it off in Settings › Audio.",
                                                 ))
                                                 .build(window, cx)
                                             }),
@@ -4431,6 +4452,7 @@ impl Dock {
                 audio.mic_volume,
                 meters.mic_live,
                 meters.mic_clipping,
+                meters.mic_leveling,
                 0,
                 &m.mic_slider,
                 (Icon::new(IconName::Mic), AppIcon::MicOff.icon()),
@@ -4456,6 +4478,7 @@ impl Dock {
                 audio.system_volume,
                 meters.system_live,
                 false,
+                0,
                 2,
                 &m.system_slider,
                 (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),

@@ -72,6 +72,9 @@ pub struct AudioInput {
     fix_one_sided: bool,
     /// Paso alto y compresor (ver `voice`), antes del volumen.
     voice_processing: AtomicBool,
+    voice_leveling: AtomicBool,
+    /// Lo que el nivelador sube o baja ahora la voz (dB).
+    leveling_db: AtomicU32,
     /// Micrófono: vigila si la señal ya llega recortada del dispositivo.
     detect_clips: bool,
     /// Marca de tiempo (ns) del último recorte en la entrada.
@@ -97,7 +100,7 @@ struct InputBuffer {
     one_sided: OneSided,
     voice: VoiceChain,
     /// Si el último bloque pasó por `voice` (al reactivarlo se parte de cero).
-    voice_active: bool,
+    voice_active: (bool, bool),
     clips: ClipDetector,
 }
 
@@ -209,6 +212,8 @@ impl Default for AudioInput {
             last_push_ns: AtomicU64::new(0),
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
+            voice_leveling: AtomicBool::new(false),
+            leveling_db: AtomicU32::new(0),
             detect_clips: false,
             last_clip_ns: AtomicU64::new(0),
             clip_log: Mutex::new((0, 0)),
@@ -230,6 +235,16 @@ impl AudioInput {
     /// Paso alto y compresor de voz (ver `voice`).
     pub fn set_voice_processing(&self, on: bool) {
         self.voice_processing.store(on, Ordering::Relaxed);
+    }
+
+    /// Nivelador de la voz (ver `voice`).
+    pub fn set_voice_leveling(&self, on: bool) {
+        self.voice_leveling.store(on, Ordering::Relaxed);
+    }
+
+    /// Lo que el nivelador está subiendo (+) o bajando (−) la voz, en dB; 0 si está apagado.
+    pub fn leveling_db(&self) -> f32 {
+        load_f32(&self.leveling_db)
     }
 
     /// La señal llegó recortada del dispositivo hace poco: hay que bajar la
@@ -257,11 +272,12 @@ impl AudioInput {
     /// de voz a las `n` muestras que se van a mezclar.
     fn process_voice(&self, buf: &mut InputBuffer, n: usize) {
         let voice = self.voice_processing.load(Ordering::Relaxed);
-        if voice != buf.voice_active {
+        let leveling = self.voice_leveling.load(Ordering::Relaxed);
+        if (voice, leveling) != buf.voice_active {
             buf.voice.reset();
-            buf.voice_active = voice;
+            buf.voice_active = (voice, leveling);
         }
-        if !voice && !self.detect_clips {
+        if !voice && !leveling && !self.detect_clips {
             return;
         }
         let InputBuffer { samples, voice: chain, clips: detector, .. } = buf;
@@ -272,10 +288,11 @@ impl AudioInput {
             if self.detect_clips {
                 clips += detector.scan(part);
             }
-            if voice {
-                chain.process(part);
+            if voice || leveling {
+                chain.process(part, voice, leveling);
             }
         }
+        store_f32(&self.leveling_db, if leveling { chain.leveling_db() } else { 0.0 });
         if clips > 0 {
             self.report_clips(clips);
         }

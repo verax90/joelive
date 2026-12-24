@@ -128,6 +128,8 @@ pub struct Meters {
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
+    /// Lo que el nivelador sube (+) o baja (−) la voz, en dB enteros.
+    pub mic_leveling: i8,
     /// Pico retenido de cada barra (dB).
     held: [f32; 6],
     /// Niveles del último repintado.
@@ -166,6 +168,7 @@ impl Meters {
             mic_live: false,
             system_live: false,
             mic_clipping: false,
+            mic_leveling: 0,
             held: [FLOOR_DB; 6],
             drawn: [FLOOR_DB; 6],
             last: Instant::now(),
@@ -197,12 +200,15 @@ impl Meters {
         self.last = now;
         let raw = self.engine.levels();
         let peaks = [raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1];
+        let leveling = raw.mic_leveling.round() as i8;
         let mut changed = self.mic_live != raw.mic_live
             || self.system_live != raw.system_live
-            || self.mic_clipping != raw.mic_clipping;
+            || self.mic_clipping != raw.mic_clipping
+            || self.mic_leveling != leveling;
         self.mic_live = raw.mic_live;
         self.system_live = raw.system_live;
         self.mic_clipping = raw.mic_clipping;
+        self.mic_leveling = leveling;
         for ((shown, held), peak) in self.db.iter_mut().zip(&mut self.held).zip(peaks) {
             *held = hold(*held, to_db(peak), dt);
             *shown = follow(*shown, *held, dt);

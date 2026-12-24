@@ -18,6 +18,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - **Camera background removal** without a green screen, on your own computer.
 - **Scenes** with cut, fade, fade to black or move transitions.
 - **Soundboard** with shortcuts that also work from other apps on GNOME.
+- **Voice**: a low-cut filter and a compressor on the mic, and a leveler that keeps your voice at the same volume whether you speak softly, loudly, close or far. It holds still in silence, so room noise is not raised.
 - **Profiles**: each one keeps its own scenes, quality, audio and soundboard. Start one from the current profile or from scratch. Export one to a single file, with the pictures, videos and sounds it uses and no keys or accounts, and import it on another computer. Or upload it to a hidden Joelive folder in your Google Drive and bring it from there on the other one.
 - **Pause the recording** and go on in the same file, with no gap.
 - **Ready-made scenes**: "Starting soon" with a countdown, "Be right back" with the chat, and "Stream ended", from the + button of Scenes.

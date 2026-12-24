@@ -1261,6 +1261,23 @@ impl SettingsView {
                         ),
                         cx,
                     ),
+                    row(
+                        tr("Nivelar la voz", "Level my voice"),
+                        Some(tr(
+                            "Sube la voz cuando hablas bajo o te alejas del micro y la baja cuando te acercas, para que \
+                             suene siempre al mismo volumen. En los silencios no toca nada: no sube el ruido de fondo.",
+                            "Turns your voice up when you speak softly or move away from the mic and down when you get \
+                             closer, so it always sounds at the same volume. It holds still in silence: background noise \
+                             is not raised.",
+                        )),
+                        Switch::new("voice-leveling").checked(audio.voice_leveling).disabled(!audio.mic_enabled).on_change(
+                            on(main, |m, on: &bool, _, cx| {
+                                m.config.audio.voice_leveling = *on;
+                                m.audio_changed(cx);
+                            }),
+                        ),
+                        cx,
+                    ),
                 ],
                 cx,
             ))

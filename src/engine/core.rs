@@ -297,6 +297,8 @@ pub struct Levels {
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo (ver `AudioInput::clipping`).
     pub mic_clipping: bool,
+    /// Lo que el nivelador sube (+) o baja (−) la voz, en dB.
+    pub mic_leveling: f32,
 }
 
 /// Bitrate de vídeo de un lienzo en marcha: el configurado y el que usa ahora
@@ -846,6 +848,7 @@ impl Engine {
         mixer.mic.set_volume(audio.mic_volume);
         mixer.mic.set_muted(audio.mic_muted);
         mixer.mic.set_voice_processing(audio.voice_processing);
+        mixer.mic.set_voice_leveling(audio.voice_leveling);
         mixer.system.set_volume(audio.system_volume);
         mixer.system.set_muted(audio.system_muted);
         let mut sessions = self.inner.audio_sessions.lock();
@@ -1418,6 +1421,7 @@ impl Engine {
             mic_live: mixer.mic.is_live(),
             system_live: mixer.system.is_live(),
             mic_clipping: mixer.mic.clipping(),
+            mic_leveling: mixer.mic.leveling_db(),
         }
     }
 

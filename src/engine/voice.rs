@@ -2,6 +2,8 @@
 //!
 //! - Micrófono: filtro paso alto (golpes de aire, retumbe y efecto de
 //!   proximidad) y compresor suave (subidas de voz), antes del volumen.
+//! - Nivelador: lleva la voz a un volumen constante, hables bajo o alto,
+//!   cerca o lejos; en los silencios no toca nada, así que no sube el ruido.
 //! - Máster: limitador con anticipación, siempre activo; nada sale por encima
 //!   de −1 dBFS y la onda no se deforma como con un recorte.
 //! - Detección de saturación en la entrada: lo que ya llega recortado del micro
@@ -24,6 +26,27 @@ const COMP_RELEASE_MS: f32 = 150.0;
 /// Compensa lo que el compresor quita a la voz normal: el nivel habitual
 /// apenas cambia y las subidas quedan contenidas.
 const COMP_MAKEUP_DB: f32 = 3.0;
+
+/// Nivelador: volumen medio (RMS) al que se lleva la voz. A −20 dBFS los picos
+/// de una voz normal rondan el umbral del compresor.
+const LEVEL_TARGET_DB: f32 = -20.0;
+/// Cuánto puede subir o bajar. Más subida levantaría el ruido de la sala.
+const LEVEL_MAX_BOOST_DB: f32 = 12.0;
+const LEVEL_MAX_CUT_DB: f32 = 6.0;
+/// Por debajo de esto no hay voz (ruido de fondo, respiración): la ganancia se queda como está.
+const LEVEL_GATE_DB: f32 = -45.0;
+/// Ventana con la que se mide el volumen de la voz, y otra corta que dice si
+/// se está hablando ahora mismo.
+const LEVEL_SLOW_MS: f32 = 400.0;
+const LEVEL_FAST_MS: f32 = 30.0;
+/// La cola de una frase cae muy por debajo de su volumen medio: ahí no se mide.
+const LEVEL_TAIL_DB: f32 = 10.0;
+/// Sube despacio (no se nota) y baja más deprisa (un grito molesta enseguida).
+const LEVEL_UP_DB_S: f32 = 3.0;
+const LEVEL_DOWN_DB_S: f32 = 12.0;
+/// La ganancia se recalcula cada tantas muestras (1,3 ms) y se suaviza entre medias.
+const LEVEL_STEP: u32 = 64;
+const LEVEL_SMOOTH_MS: f32 = 10.0;
 
 /// Techo del limitador: −1 dBFS deja margen para los picos entre muestras que
 /// añade el codificador AAC al reconstruir la onda.
@@ -144,30 +167,116 @@ impl Compressor {
     }
 }
 
-/// Cadena de la voz: paso alto y compresor.
+/// Nivelador de la voz: mide su volumen medio mientras se habla y mueve la
+/// ganancia poco a poco hasta dejarlo en `LEVEL_TARGET_DB`.
+#[derive(Clone, Copy)]
+struct Leveler {
+    /// Potencia media de la voz (ventana lenta) y de ahora mismo (rápida).
+    slow: f32,
+    fast: f32,
+    slow_coef: f32,
+    fast_coef: f32,
+    smooth: f32,
+    /// Ganancia decidida (dB) y la que se aplica, que la sigue sin saltos.
+    gain_db: f32,
+    target: f32,
+    gain: f32,
+    count: u32,
+}
+
+impl Leveler {
+    fn new() -> Self {
+        Self {
+            slow: 0.0,
+            fast: 0.0,
+            slow_coef: time_coef(LEVEL_SLOW_MS),
+            fast_coef: time_coef(LEVEL_FAST_MS),
+            smooth: 1.0 - time_coef(LEVEL_SMOOTH_MS),
+            gain_db: 0.0,
+            target: 1.0,
+            gain: 1.0,
+            count: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Con voz, acerca la ganancia a la que dejaría el volumen medio en el objetivo.
+    fn decide(&mut self) {
+        let gate = db_to_gain(LEVEL_GATE_DB).powi(2);
+        let speaking = self.fast > gate && self.fast > self.slow * db_to_gain(-LEVEL_TAIL_DB).powi(2);
+        if !speaking || !self.slow.is_finite() {
+            return;
+        }
+        let level_db = 10.0 * self.slow.log10();
+        let want = (LEVEL_TARGET_DB - level_db).clamp(-LEVEL_MAX_CUT_DB, LEVEL_MAX_BOOST_DB);
+        let seconds = LEVEL_STEP as f32 / SAMPLE_RATE as f32;
+        let step = (want - self.gain_db).clamp(-LEVEL_DOWN_DB_S * seconds, LEVEL_UP_DB_S * seconds);
+        self.gain_db += step;
+        self.target = db_to_gain(self.gain_db);
+    }
+
+    #[inline(always)]
+    fn process(&mut self, frame: &mut [f32; CHANNELS]) {
+        let power = (frame[0] * frame[0]).max(frame[1] * frame[1]);
+        if power.is_finite() {
+            self.slow = power + (self.slow - power) * self.slow_coef;
+            self.fast = power + (self.fast - power) * self.fast_coef;
+        }
+        self.count += 1;
+        if self.count == LEVEL_STEP {
+            self.count = 0;
+            self.decide();
+        }
+        self.gain += (self.target - self.gain) * self.smooth;
+        for x in frame {
+            *x *= self.gain;
+        }
+    }
+}
+
+/// Cadena de la voz: paso alto, nivelador y compresor.
 #[derive(Clone, Copy)]
 pub struct VoiceChain {
     high_pass: HighPass,
+    leveler: Leveler,
     compressor: Compressor,
 }
 
 impl Default for VoiceChain {
     fn default() -> Self {
-        Self { high_pass: HighPass::new(HIGH_PASS_HZ), compressor: Compressor::new() }
+        Self { high_pass: HighPass::new(HIGH_PASS_HZ), leveler: Leveler::new(), compressor: Compressor::new() }
     }
 }
 
 impl VoiceChain {
     pub fn reset(&mut self) {
         self.high_pass.reset();
+        self.leveler.reset();
         self.compressor.reset();
     }
 
-    pub fn process(&mut self, frames: &mut [[f32; CHANNELS]]) {
+    /// `filters`: paso alto y compresor. `leveling`: el nivelador, que va entre
+    /// los dos para que el compresor contenga lo que el nivelador suba.
+    pub fn process(&mut self, frames: &mut [[f32; CHANNELS]], filters: bool, leveling: bool) {
         for frame in frames {
-            self.high_pass.process(frame);
-            self.compressor.process(frame);
+            if filters {
+                self.high_pass.process(frame);
+            }
+            if leveling {
+                self.leveler.process(frame);
+            }
+            if filters {
+                self.compressor.process(frame);
+            }
         }
+    }
+
+    /// Lo que el nivelador está subiendo (+) o bajando (−) la voz, en dB.
+    pub fn leveling_db(&self) -> f32 {
+        self.leveler.gain_db
     }
 }
 
@@ -322,21 +431,76 @@ mod tests {
         // Voz tranquila (−30 dBFS): sólo la compensación de +3 dB.
         let mut chain = VoiceChain::default();
         let mut quiet = sine(300.0, 0.0316, SAMPLE_RATE as usize);
-        chain.process(&mut quiet);
+        chain.process(&mut quiet, true, false);
         let gain = peak(&quiet[24_000..]) / 0.0316;
         assert!((gain - db_to_gain(COMP_MAKEUP_DB)).abs() < 0.02, "ganancia {gain}");
         // Un grito a 0 dBFS queda muy por debajo del techo del limitador.
         let mut chain = VoiceChain::default();
         let mut shout = sine(300.0, 1.0, SAMPLE_RATE as usize);
-        chain.process(&mut shout);
+        chain.process(&mut shout, true, false);
         let out = peak(&shout[24_000..]);
         assert!(out < 0.4, "grito comprimido a {out}");
         // Tras un corte seco el filtro resuena unos milisegundos y se apaga;
         // nada de NaN ni de ruido residual en un silencio largo.
         let mut silence = vec![[0.0; 2]; SAMPLE_RATE as usize * 4];
-        chain.process(&mut silence);
+        chain.process(&mut silence, true, false);
         assert!(silence.iter().flatten().all(|x| x.is_finite()));
         assert!(peak(&silence[SAMPLE_RATE as usize / 10..]) < 1e-4, "resto {}", peak(&silence[4800..]));
+    }
+
+    fn level_db(frames: &[[f32; 2]]) -> f32 {
+        20.0 * rms(frames).log10()
+    }
+
+    #[test]
+    fn leveler_brings_quiet_and_loud_voices_to_the_same_volume() {
+        let second = SAMPLE_RATE as usize;
+        // Voz baja (−30 dBFS RMS): sube poco a poco hasta el objetivo.
+        let mut chain = VoiceChain::default();
+        let mut quiet = sine(300.0, 0.0447, second * 6);
+        chain.process(&mut quiet, false, true);
+        assert!(level_db(&quiet[..second / 2]) < -28.0, "no sube de golpe: {}", level_db(&quiet[..second / 2]));
+        let out = level_db(&quiet[second * 5..]);
+        assert!((out - LEVEL_TARGET_DB).abs() < 0.5, "voz baja a {out} dB");
+        assert!((chain.leveling_db() - 10.0).abs() < 0.5, "ganancia {}", chain.leveling_db());
+        // Voz alta (−12 dBFS RMS): baja, y más deprisa.
+        let mut chain = VoiceChain::default();
+        let mut loud = sine(300.0, 0.355, second * 2);
+        chain.process(&mut loud, false, true);
+        let out = level_db(&loud[second..]);
+        assert!((out - (-12.0 - LEVEL_MAX_CUT_DB)).abs() < 0.5, "voz alta a {out} dB");
+        // Un susurro no se sube más del tope.
+        let mut chain = VoiceChain::default();
+        let mut whisper = sine(300.0, 0.012, second * 8);
+        chain.process(&mut whisper, false, true);
+        assert!((chain.leveling_db() - LEVEL_MAX_BOOST_DB).abs() < 0.01, "tope {}", chain.leveling_db());
+    }
+
+    #[test]
+    fn leveler_leaves_silence_and_room_noise_alone() {
+        let second = SAMPLE_RATE as usize;
+        // Sólo ruido de sala (−55 dBFS): no se toca.
+        let mut chain = VoiceChain::default();
+        let mut noise = sine(200.0, 0.0025, second * 5);
+        let input = noise.clone();
+        chain.process(&mut noise, false, true);
+        assert_eq!(chain.leveling_db(), 0.0);
+        assert!(noise.iter().zip(&input).all(|(o, i)| (o[0] - i[0]).abs() < 1e-6));
+        // Tras hablar bajo, una pausa larga no mueve la ganancia: ni sigue
+        // subiendo en la cola de la frase ni levanta el ruido del silencio.
+        let mut voice = sine(300.0, 0.0447, second * 2);
+        chain.process(&mut voice, false, true);
+        let before = chain.leveling_db();
+        assert!(before > 4.0, "ya ha subido: {before}");
+        let mut pause = vec![[0.0; 2]; second * 5];
+        chain.process(&mut pause, false, true);
+        chain.process(&mut sine(200.0, 0.0025, second * 5), false, true);
+        assert!((chain.leveling_db() - before).abs() < 0.3, "pausa: {before} → {}", chain.leveling_db());
+        // Y con valores imposibles no se rompe.
+        chain.process(&mut vec![[f32::NAN, f32::INFINITY]; 512], false, true);
+        let mut after = sine(300.0, 0.1, second);
+        chain.process(&mut after, false, true);
+        assert!(after.iter().flatten().all(|x| x.is_finite()));
     }
 
     #[test]
