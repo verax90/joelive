@@ -83,18 +83,18 @@ enum TexKey {
     Video(u64),
     Image(String),
     Text(String, u32, u32),
-    /// La escena entrante de un fundido cruzado, pintada aparte.
-    Incoming,
+    /// La escena entrante de un fundido cruzado, pintada aparte (una por lienzo).
+    Incoming(Canvas),
     /// El lienzo ya pintado, para reducirlo al tamaño del preview.
-    Canvas,
+    Canvas(Canvas),
     /// Tarjeta de cuenta atrás: texto y estilo.
     Card(String, String),
     /// Tarjeta del chat: mensaje, si ya tiene avatar, emojis con imagen, ancho y tamaño.
     Chat(u64, bool, usize, u32, u32),
     /// Tarjeta de una alerta: alerta, si ya tiene avatar, emojis con imagen, ancho y estilo.
     Alert(u64, bool, usize, u32, String),
-    /// Columna de mensajes de una fuente «Chat»: id de la fuente y versión.
-    Feed(u64, u64),
+    /// Columna de mensajes de una fuente «Chat»: id de la fuente, lienzo y versión.
+    Feed(u64, Canvas, u64),
     /// Panel de fondo de una fuente «Chat»: tamaño y estilo.
     Panel(u32, u32, String),
     /// La repetición en marcha.
@@ -222,6 +222,23 @@ struct Signature {
     split: usize,
 }
 
+/// Lo propio de cada lienzo: dónde se pinta y lo último que se leyó de él.
+#[derive(Default)]
+struct Surface {
+    target: Option<Target>,
+    /// El lienzo reducido al tamaño del preview.
+    small: Option<(wgpu::TextureView, Readback)>,
+    last: Option<Signature>,
+    last_read: Composed,
+}
+
+fn ix(canvas: Canvas) -> usize {
+    match canvas {
+        Canvas::Main => 0,
+        Canvas::Vertical => 1,
+    }
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -231,13 +248,10 @@ pub struct GpuCompositor {
     sampler: wgpu::Sampler,
     uniform_stride: u64,
     uniforms: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
-    target: Option<Target>,
-    /// El lienzo reducido al tamaño del preview.
-    small: Option<(wgpu::TextureView, Readback)>,
+    /// Por lienzo: [principal, vertical].
+    surfaces: [Surface; 2],
     writes: std::cell::Cell<u64>,
     started: std::time::Instant,
-    last: Option<Signature>,
-    last_read: Composed,
     textures: HashMap<TexKey, Option<Tex>>,
     /// Tarjetas de cuenta atrás guardadas, de la más antigua a la más nueva.
     cards: std::collections::VecDeque<TexKey>,
@@ -248,10 +262,10 @@ pub struct GpuCompositor {
     /// Tamaño nativo (píxeles) de cada fuente con imagen del último lienzo,
     /// por id: lo usa «Ajustar al lienzo».
     pub native_sizes: HashMap<u64, (f32, f32)>,
-    /// Estado de cada fuente «Chat», por id.
-    feeds: HashMap<u64, Feed>,
-    /// Estado de cada rótulo, por id.
-    thirds: HashMap<u64, Third>,
+    /// Estado de cada fuente «Chat», por id y lienzo (en cada uno tiene su tamaño).
+    feeds: HashMap<(u64, Canvas), Feed>,
+    /// Estado de cada rótulo, por id y lienzo (en cada uno se muestra u oculta aparte).
+    thirds: HashMap<(u64, Canvas), Third>,
     /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
     timings: Option<Timings>,
 }
@@ -394,12 +408,9 @@ impl GpuCompositor {
             sampler,
             uniform_stride,
             uniforms: None,
-            target: None,
-            small: None,
+            surfaces: Default::default(),
             writes: Default::default(),
             started: std::time::Instant::now(),
-            last: None,
-            last_read: Composed::default(),
             textures: HashMap::new(),
             cards: Default::default(),
             chat_rect: None,
@@ -459,14 +470,14 @@ impl GpuCompositor {
         );
     }
 
-    fn ensure_target(&mut self, width: u32, height: u32) {
-        if self.target.as_ref().is_some_and(|t| (t.readback.width, t.readback.height) == (width, height)) {
+    fn ensure_target(&mut self, canvas: Canvas, width: u32, height: u32) {
+        if self.surfaces[ix(canvas)].target.as_ref().is_some_and(|t| (t.readback.width, t.readback.height) == (width, height)) {
             return;
         }
         let texture = self.canvas_texture(width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let canvas_tex = self.wrap(texture.clone(), width, height);
-        self.textures.insert(TexKey::Canvas, Some(canvas_tex));
+        self.textures.insert(TexKey::Canvas(canvas), Some(canvas_tex));
         let incoming = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("joelive-incoming"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -479,9 +490,23 @@ impl GpuCompositor {
         });
         let incoming_view = incoming.create_view(&wgpu::TextureViewDescriptor::default());
         let incoming_tex = self.wrap(incoming, width, height);
-        self.textures.insert(TexKey::Incoming, Some(incoming_tex));
-        self.target = Some(Target { view, incoming: incoming_view, readback: Readback::new(&self.device, texture) });
-        self.last = None;
+        self.textures.insert(TexKey::Incoming(canvas), Some(incoming_tex));
+        let surface = &mut self.surfaces[ix(canvas)];
+        surface.target = Some(Target { view, incoming: incoming_view, readback: Readback::new(&self.device, texture) });
+        surface.last = None;
+    }
+
+    /// Suelta lo de un lienzo que deja de usarse (el vertical, al desactivarlo).
+    pub fn release(&mut self, canvas: Canvas) {
+        self.surfaces[ix(canvas)] = Surface::default();
+        self.textures.remove(&TexKey::Canvas(canvas));
+        self.textures.remove(&TexKey::Incoming(canvas));
+        let old: Vec<TexKey> = self.feeds.iter().filter(|((_, c), _)| *c == canvas).map(|(_, feed)| feed.key.clone()).collect();
+        for key in old {
+            self.textures.remove(&key);
+        }
+        self.feeds.retain(|(_, c), _| *c != canvas);
+        self.thirds.retain(|(_, c), _| *c != canvas);
     }
 
     fn canvas_texture(&self, width: u32, height: u32) -> wgpu::Texture {
@@ -497,13 +522,13 @@ impl GpuCompositor {
         })
     }
 
-    fn ensure_small(&mut self, (width, height): (u32, u32)) {
-        if self.small.as_ref().is_some_and(|(_, r)| (r.width, r.height) == (width, height)) {
+    fn ensure_small(&mut self, canvas: Canvas, (width, height): (u32, u32)) {
+        if self.surfaces[ix(canvas)].small.as_ref().is_some_and(|(_, r)| (r.width, r.height) == (width, height)) {
             return;
         }
         let texture = self.canvas_texture(width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.small = Some((view, Readback::new(&self.device, texture)));
+        self.surfaces[ix(canvas)].small = Some((view, Readback::new(&self.device, texture)));
     }
 
     /// Búfer de uniformes con sitio para `count` rectángulos.
@@ -604,8 +629,8 @@ impl GpuCompositor {
     /// columna de mensajes, que se rehace cuando llegan y entra deslizándose.
     #[allow(clippy::too_many_arguments)]
     fn feed_quads(
-        &mut self, id: u64, style: &crate::config::ChatFeed, rect: (f32, f32, f32, f32), opacity: f32, frames: &Frames,
-        (cw, ch): (f32, f32), quads: &mut Vec<(Quad, TexKey)>,
+        &mut self, (id, canvas): (u64, Canvas), style: &crate::config::ChatFeed, rect: (f32, f32, f32, f32), opacity: f32,
+        frames: &Frames, (cw, ch): (f32, f32), quads: &mut Vec<(Quad, TexKey)>,
     ) {
         use crate::config::ChatBackground;
         let (mut x, mut y, mut w, mut h) = (rect.0.round(), rect.1.round(), rect.2.round(), rect.3.round());
@@ -624,15 +649,15 @@ impl GpuCompositor {
             return;
         }
         let size = (w as u32, h as u32);
-        let feed = self.feeds.entry(id).or_insert_with(|| Feed::new(style));
+        let feed = self.feeds.entry((id, canvas)).or_insert_with(|| Feed::new(style));
         if let Some(column) = feed.update(style, size, &frames.messages, frames.live) {
-            let new = TexKey::Feed(id, feed.version);
+            let new = TexKey::Feed(id, canvas, feed.version);
             let old = std::mem::replace(&mut feed.key, new.clone());
             self.textures.remove(&old);
             let tex = column.map(|b| self.upload(b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &b.rgba));
             self.textures.insert(new, tex);
         }
-        let feed = &self.feeds[&id];
+        let feed = &self.feeds[&(id, canvas)];
         if frames.live && feed.sample {
             return;
         }
@@ -652,11 +677,11 @@ impl GpuCompositor {
     /// El rótulo, pegado abajo a la izquierda de su caja: entra deslizándose
     /// desde la izquierda al mostrarlo y sale por donde vino al ocultarlo.
     fn lower_third_quads(
-        &mut self, id: u64, l: &crate::config::LowerThird, layout: &crate::config::Layout, opacity: f32, (cw, ch): (f32, f32),
-        quads: &mut Vec<(Quad, TexKey)>,
+        &mut self, (id, canvas): (u64, Canvas), l: &crate::config::LowerThird, layout: &crate::config::Layout, opacity: f32,
+        (cw, ch): (f32, f32), quads: &mut Vec<(Quad, TexKey)>,
     ) {
         let now = std::time::Instant::now();
-        let third = self.thirds.entry(id).or_insert_with(|| Third::new(layout.visible, now));
+        let third = self.thirds.entry((id, canvas)).or_insert_with(|| Third::new(layout.visible, now));
         third.set(layout.visible, now);
         let progress = third.progress(now);
         let drawn = format!("{l:?}");
@@ -708,7 +733,7 @@ impl GpuCompositor {
             let layout = source.layout(canvas);
             if let SourceKind::LowerThird(l) = &source.kind {
                 // Se sigue pintando oculto mientras sale.
-                self.lower_third_quads(source.id, l, &layout, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
+                self.lower_third_quads((source.id, canvas), l, &layout, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
                 continue;
             }
             if !layout.visible {
@@ -778,7 +803,7 @@ impl GpuCompositor {
                     continue;
                 }
                 SourceKind::ChatFeed(style) => {
-                    self.feed_quads(source.id, style, (layout.x, layout.y, layout.w, layout.h), opacity, frames, (cw, ch), &mut quads);
+                    self.feed_quads((source.id, canvas), style, (layout.x, layout.y, layout.w, layout.h), opacity, frames, (cw, ch), &mut quads);
                     continue;
                 }
                 SourceKind::TwitchAlerts(style) => {
@@ -825,7 +850,7 @@ impl GpuCompositor {
     ) -> Result<Composed> {
         let t0 = std::time::Instant::now();
         self.chat_rect = None;
-        self.ensure_target(width, height);
+        self.ensure_target(canvas, width, height);
         if let Some(frame) = &frames.screen {
             self.update_frame(TexKey::Screen, frame);
         }
@@ -866,7 +891,7 @@ impl GpuCompositor {
             Some((from, t, _)) => {
                 let incoming = self.scene_quads(scene, canvas, width, height, frames);
                 let mut quads = self.scene_quads(from, canvas, width, height, frames);
-                quads.push((Quad { dst: full, uv: whole, color: [ease(t); 4], fx: Fx::default() }, TexKey::Incoming));
+                quads.push((Quad { dst: full, uv: whole, color: [ease(t); 4], fx: Fx::default() }, TexKey::Incoming(canvas)));
                 (incoming, quads)
             }
         };
@@ -892,22 +917,24 @@ impl GpuCompositor {
             keys: quads.iter().map(|(_, key)| key.clone()).collect(),
             split,
         };
-        if self.last.as_ref() != Some(&signature) {
-            self.last_read = Composed::default();
+        let surface = &mut self.surfaces[ix(canvas)];
+        if surface.last.as_ref() != Some(&signature) {
+            surface.last_read = Composed::default();
         }
-        let have_preview = |size| self.last_read.preview.as_ref().is_some_and(|p| (p.width() as u32, p.height() as u32) == size);
-        if (!want_full || self.last_read.full.is_some()) && preview.is_none_or(have_preview) && self.last.as_ref() == Some(&signature) {
-            return Ok(self.last_read.clone());
+        let have_preview = |size| surface.last_read.preview.as_ref().is_some_and(|p| (p.width() as u32, p.height() as u32) == size);
+        if (!want_full || surface.last_read.full.is_some()) && preview.is_none_or(have_preview) && surface.last.as_ref() == Some(&signature) {
+            return Ok(surface.last_read.clone());
         }
         // Si algo falla a medias, el siguiente se pinta entero.
-        self.last = None;
+        surface.last = None;
         if let Some(size) = small {
-            self.ensure_small(size);
+            self.ensure_small(canvas, size);
         }
         self.ensure_uniforms(quads.len() as u64 + 1);
         let (uniform_buffer, uniform_bind, _) = self.uniforms.as_ref().expect("uniformes creados");
         self.queue.write_buffer(uniform_buffer, 0, &signature.quads);
-        let target = self.target.as_ref().expect("lienzo creado");
+        let surface = &self.surfaces[ix(canvas)];
+        let target = surface.target.as_ref().expect("lienzo creado");
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("joelive-frame") });
         let passes: &[(&wgpu::TextureView, std::ops::Range<usize>)] = if crossfade {
             &[(&target.incoming, 0..split), (&target.view, split..quads.len())]
@@ -927,8 +954,8 @@ impl GpuCompositor {
         if want_full {
             target.readback.copy(&mut encoder);
         }
-        let small = small.and(self.small.as_ref());
-        if let (Some((view, readback)), Some(Some(tex))) = (small, self.textures.get(&TexKey::Canvas)) {
+        let small = small.and(surface.small.as_ref());
+        if let (Some((view, readback)), Some(Some(tex))) = (small, self.textures.get(&TexKey::Canvas(canvas))) {
             let mut pass = begin_pass(&mut encoder, view);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, uniform_bind, &[(quads.len() as u64 * self.uniform_stride) as u32]);
@@ -961,8 +988,9 @@ impl GpuCompositor {
             t.copy_out += t2.elapsed();
             t.report();
         }
-        self.last = Some(signature);
-        self.last_read = out.clone();
+        let surface = &mut self.surfaces[ix(canvas)];
+        surface.last = Some(signature);
+        surface.last_read = out.clone();
         Ok(out)
     }
 
@@ -1168,7 +1196,7 @@ impl Feed {
             sample: false,
             entering: 0.0,
             since: std::time::Instant::now() - FEED_STEP,
-            key: TexKey::Feed(0, 0),
+            key: TexKey::Feed(0, Canvas::Main, 0),
             version: 0,
         }
     }
@@ -1513,7 +1541,7 @@ mod tests {
         std::thread::sleep(FEED_STEP);
         let two = Frames { live: true, messages: Arc::new(vec![msg(1, "hola"), msg(2, "¿qué tal?")]), ..Frames::default() };
         gpu.pixels(&scene, None, Canvas::Main, w, h, &two).unwrap();
-        let feed = &gpu.feeds[&100];
+        let feed = &gpu.feeds[&(100, Canvas::Main)];
         assert!(feed.entering > 0.0 && feed.entrance() < 1.0, "el nuevo está entrando");
         assert_eq!(feed.keys, vec![2, 1]);
     }
@@ -1752,5 +1780,58 @@ mod tests {
         scene.sources[1].visible = false;
         let next = read(&scene, &frames, small).preview.unwrap();
         assert_eq!(center(&next), [0x80, 0x40, 0x20, 255]);
+    }
+
+    /// Cada lienzo tiene su tamaño, sus posiciones y su propia memoria: pintar
+    /// uno no obliga a repintar el otro.
+    #[test]
+    fn main_and_vertical_canvases_live_side_by_side() {
+        let Ok(mut gpu) = GpuCompositor::new() else {
+            eprintln!("sin GPU: prueba omitida");
+            return;
+        };
+        let (main, vertical) = ((640, 360), (360, 640));
+        let mut scene = Scene::new("test");
+        let mut source = Source::new("color", SourceKind::Color { rgb: 0xFF0000 }, main);
+        source.set_rect((0.0, 0.0, 320.0, 360.0));
+        // En vertical, sólo la mitad de abajo.
+        let mut layout = source.layout(Canvas::Main);
+        (layout.x, layout.y, layout.w, layout.h) = (0.0, 320.0, 360.0, 320.0);
+        source.set_layout(Canvas::Vertical, layout);
+        scene.sources.push(source);
+        let frames = Frames::default();
+        let want = Want { full: true, preview: Some((180, 320)) };
+        let px = |out: &[u8], w: usize, x: usize, y: usize| out[(y * w + x) * 4..][..3].to_vec();
+        let red = vec![0, 0, 255];
+
+        let h = gpu.compose(&scene, None, Canvas::Main, main, &frames, want).unwrap();
+        let v = gpu.compose(&scene, None, Canvas::Vertical, vertical, &frames, want).unwrap();
+        let (h_full, v_full) = (h.full.unwrap(), v.full.unwrap());
+        assert_eq!((h_full.len(), v_full.len()), (640 * 360 * 4, 360 * 640 * 4));
+        assert_eq!((px(&h_full, 640, 100, 100), px(&h_full, 640, 500, 100)), (red.clone(), vec![0, 0, 0]));
+        assert_eq!((px(&v_full, 360, 100, 100), px(&v_full, 360, 100, 500)), (vec![0, 0, 0], red.clone()));
+        let preview = v.preview.unwrap();
+        assert_eq!((preview.width(), preview.height()), (180, 320));
+        assert_eq!(preview.bgra()[(250 * 180 + 50) * 4..][..3], red[..]);
+
+        // Sin cambios, cada uno devuelve lo suyo sin volver a leerlo.
+        let again = gpu.compose(&scene, None, Canvas::Main, main, &frames, want).unwrap();
+        assert!(Arc::ptr_eq(&again.full.unwrap(), &h_full));
+        let again = gpu.compose(&scene, None, Canvas::Vertical, vertical, &frames, want).unwrap();
+        assert!(Arc::ptr_eq(&again.full.unwrap(), &v_full));
+
+        // Un fundido cruzado en cada lienzo mezcla sus dos escenas.
+        let mut blue = Scene::new("azul");
+        blue.sources.push(Source::new("azul", SourceKind::Color { rgb: 0x0000FF }, main));
+        let whole = crate::config::Layout { w: 360.0, h: 640.0, ..blue.sources[0].layout(Canvas::Main) };
+        blue.sources[0].set_layout(Canvas::Vertical, whole);
+        let mid = gpu.compose(&blue, Some((&scene, 0.5, TransitionKind::Fade)), Canvas::Vertical, vertical, &frames, want).unwrap();
+        let mixed = px(&mid.full.unwrap(), 360, 100, 500);
+        assert!(mixed[0] > 90 && mixed[2] > 90, "{mixed:?}");
+
+        // Al soltar el vertical, el principal sigue como estaba.
+        gpu.release(Canvas::Vertical);
+        let again = gpu.compose(&scene, None, Canvas::Main, main, &frames, want).unwrap();
+        assert!(Arc::ptr_eq(&again.full.unwrap(), &h_full));
     }
 }

@@ -112,11 +112,7 @@ fn section_lead(ix: usize) -> &'static str {
     match ix {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
-        2 => if cfg!(target_os = "linux") {
-            tr("Resolución y fotogramas.", "Resolution and frame rate.")
-        } else {
-            tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas.")
-        },
+        2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
         3 => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         _ if LINUX => tr("Idioma, tamaño de la interfaz y avisos del chat.", "Language, interface size and chat alerts."),
@@ -760,7 +756,7 @@ impl SettingsView {
                             .child(footnote(trf!("{active} de {} activos", "{active} of {} on", dests.len()), cx)),
                     )
                     .child(card(rows, cx))
-                    .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical && !cfg!(target_os = "linux"), |el| el.child(add_youtube_vertical))),
+                    .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical, |el| el.child(add_youtube_vertical))),
             )
             .child(
                 group(
@@ -1166,10 +1162,10 @@ impl SettingsView {
                 [
                     row(
                         tr("Resolución", "Resolution"),
-                        Some(if LINUX { tr("Es también la resolución de salida.", "It's also the output resolution.") } else { tr(
+                        Some(tr(
                             "Es también la resolución de salida. Para TikTok o Instagram a la vez, activa el lienzo vertical.",
                             "It's also the output resolution. For TikTok or Instagram at the same time, turn on the vertical canvas.",
-                        ) }),
+                        )),
                         choice("resolution", main, resolutions, (video.width, video.height), live, |m, (w, h), cx| {
                             m.config.video.width = w;
                             m.config.video.height = h;
@@ -1196,8 +1192,7 @@ impl SettingsView {
                 ],
                 cx,
             ))
-            // En Linux todavía no se compone el lienzo vertical.
-            .when(!cfg!(target_os = "linux"), |el| el.child(group(tr("Lienzo vertical", "Vertical canvas"), vertical_rows, cx)))
+            .child(group(tr("Lienzo vertical", "Vertical canvas"), vertical_rows, cx))
             .child(group(
                 tr("Vista previa", "Preview"),
                 [row(

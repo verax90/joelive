@@ -1,13 +1,13 @@
 //! Núcleo del motor en Linux.
 //!
-//! Misma API que `src/engine/core.rs` (macOS). Un hilo compone el lienzo
-//! principal (compositor provisional en CPU) mientras se ve el preview o se
-//! emite; en directo lo codifica en H.264 por VA-API y lo reparte a los
+//! Misma API que `src/engine/core.rs` (macOS). Un hilo compone los lienzos (el
+//! principal y, si está activado, el vertical) mientras se ve el preview o se
+//! emite; en directo codifica cada uno en H.264 por VA-API y lo reparte a sus
 //! destinos RTMP con el `Broadcaster` de Midulive. La pantalla llega del portal
 //! de Wayland por PipeWire (`capture.rs`); el micro y el audio del sistema, de
 //! PipeWire, y se mezclan y codifican en AAC con el mezclador de Midulive.
 //! La grabación en MP4 (el escritor de Midulive) lleva su propio codificador,
-//! salvo que se elija el de la emisión; cada uno reparte por su `Hub`. Todavía sin lienzo vertical ni Enhanced
+//! salvo que se elija el de la emisión; cada uno reparte por su `Hub`. Todavía sin Enhanced
 //! Broadcasting.
 
 use super::video::VideoPlayer;
@@ -28,7 +28,7 @@ use super::replay::{Replay, ReplayBuffer};
 use super::spectrum::Spectrum;
 use super::sys::PixelBuffer;
 use super::video_encoder::{KeyframeRequester, VideoEncoder, VideoEncoderConfig};
-use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKind, TransitionKind, TransitionSettings, VideoSettings};
+use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, Source, SourceKind, TransitionKind, TransitionSettings, VideoSettings};
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
@@ -197,14 +197,15 @@ struct Track {
 }
 
 impl Track {
-    /// Con `record`, el de la grabación con calidad propia.
-    fn open(video: &VideoSettings, config: &Config, record: Option<u32>, replay_secs: &Arc<AtomicU32>) -> Result<Self> {
+    /// Un lienzo de `size` a `kbps`. Con `record`, el de la grabación con
+    /// calidad propia.
+    fn open(size: (u32, u32), fps: u32, kbps: u32, config: &Config, record: bool, replay_secs: &Arc<AtomicU32>) -> Result<Self> {
         let output = &config.output;
         let info = StreamInfo {
-            width: video.width,
-            height: video.height,
-            fps: video.fps,
-            video_kbps: record.unwrap_or(output.video_bitrate_kbps),
+            width: size.0,
+            height: size.1,
+            fps,
+            video_kbps: kbps,
             audio_kbps: output.audio_bitrate_kbps,
             hevc: false,
         };
@@ -213,12 +214,12 @@ impl Track {
         let to_hub = hub.clone();
         let encoder = VideoEncoder::start(
             &VideoEncoderConfig {
-                width: video.width,
-                height: video.height,
-                fps: video.fps,
+                width: size.0,
+                height: size.1,
+                fps,
                 bitrate_kbps: info.video_kbps,
                 keyframe_interval_sec: output.keyframe_interval_sec,
-                variable: record.is_some(),
+                variable: record,
             },
             Box::new(move |pkt| to_hub.push(&pkt)),
         )?;
@@ -229,7 +230,7 @@ impl Track {
             }
         });
         let governor =
-            (record.is_none() && output.dynamic_bitrate).then(|| Mutex::new(Governor::new(info.video_kbps, 1)));
+            (!record && output.dynamic_bitrate).then(|| Mutex::new(Governor::new(info.video_kbps, 1)));
         Ok(Self { encoder, hub, info, request_keyframe, governor })
     }
 
@@ -255,14 +256,55 @@ struct Session {
     audio: Arc<AudioFan>,
     /// El vídeo de la emisión (y de la grabación, si es «igual que la emisión»).
     stream: Option<Track>,
+    /// El del lienzo vertical, para sus destinos.
+    vertical: Option<Track>,
     /// El de la grabación con calidad propia.
     record: Option<Track>,
 }
 
-impl Session {
-    fn track(&mut self, record: bool) -> &mut Option<Track> {
-        if record { &mut self.record } else { &mut self.stream }
+/// Cada codificador de vídeo de una sesión.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Stream,
+    Vertical,
+    Record,
+}
+
+impl Slot {
+    /// El de la emisión de un lienzo.
+    fn of(canvas: Canvas) -> Self {
+        match canvas {
+            Canvas::Main => Slot::Stream,
+            Canvas::Vertical => Slot::Vertical,
+        }
     }
+}
+
+impl Session {
+    fn track(&mut self, slot: Slot) -> &mut Option<Track> {
+        match slot {
+            Slot::Stream => &mut self.stream,
+            Slot::Vertical => &mut self.vertical,
+            Slot::Record => &mut self.record,
+        }
+    }
+
+    /// Los que emiten: el del lienzo principal y el del vertical.
+    fn streams(&self) -> impl Iterator<Item = (Canvas, &Track)> {
+        [(Canvas::Main, &self.stream), (Canvas::Vertical, &self.vertical)].into_iter().filter_map(|(c, t)| Some((c, t.as_ref()?)))
+    }
+}
+
+fn ix(canvas: Canvas) -> usize {
+    match canvas {
+        Canvas::Main => 0,
+        Canvas::Vertical => 1,
+    }
+}
+
+/// ¿Se ve la fuente en algún lienzo activo?
+fn shown(source: &Source, vertical: bool) -> bool {
+    source.visible || (vertical && source.layout(Canvas::Vertical).visible)
 }
 
 /// La captura de pantalla: una sola sesión del portal para todas las fuentes
@@ -442,8 +484,8 @@ struct Inner {
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
     chat: Mutex<ChatState>,
     alert: Mutex<Spotlight<crate::config::TwitchAlert>>,
-    /// Dónde ha quedado el mensaje actual en el lienzo (para la X de la interfaz).
-    chat_rect: Mutex<Option<(f32, f32, f32, f32)>>,
+    /// Dónde ha quedado el mensaje actual en cada lienzo (para la X de la interfaz).
+    chat_rect: Mutex<[Option<(f32, f32, f32, f32)>; 2]>,
     /// Tamaño nativo de cada fuente con imagen (ver `native_size`).
     native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
     gpu: Mutex<GpuSampler>,
@@ -452,10 +494,15 @@ struct Inner {
     transition: Mutex<TransitionSettings>,
     active_transition: Mutex<Option<Transition>>,
     video: Mutex<VideoSettings>,
-    preview: Mutex<Option<PixelBuffer>>,
+    /// Tamaño del lienzo vertical (`None`: desactivado).
+    vertical: Mutex<Option<(u32, u32)>>,
+    /// Por lienzo: [principal, vertical].
+    preview: Mutex<[Option<PixelBuffer>; 2]>,
     preview_tx: async_channel::Sender<()>,
-    /// A qué tamaño (píxeles de pantalla) lo pinta la ventana; sin él, entero.
-    preview_size: Mutex<Option<(u32, u32)>>,
+    /// A qué tamaño (píxeles de pantalla) pinta la ventana cada lienzo; sin él, entero.
+    preview_size: Mutex<[Option<(u32, u32)>; 2]>,
+    /// Lienzos que se ven en el preview.
+    preview_canvases: Mutex<[bool; 2]>,
     session: Mutex<Option<Session>>,
     stream_started: Mutex<Option<Instant>>,
     record_started: Mutex<Option<Instant>>,
@@ -510,9 +557,11 @@ impl Engine {
             transition: Mutex::new(config.transition),
             active_transition: Mutex::default(),
             video: Mutex::new(config.video.clone()),
+            vertical: Mutex::new(config.vertical.enabled.then_some((config.vertical.width, config.vertical.height))),
             preview: Mutex::default(),
             preview_tx: tx,
             preview_size: Mutex::default(),
+            preview_canvases: Mutex::new([true, false]),
             session: Mutex::default(),
             stream_started: Mutex::default(),
             record_started: Mutex::default(),
@@ -551,7 +600,8 @@ impl Engine {
 
     /// ¿Se ve alguna fuente «Chat» en la escena?
     pub fn wants_chat_feed(&self) -> bool {
-        self.inner.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::ChatFeed(_)))
+        let vertical = self.inner.has_vertical();
+        self.inner.scene.lock().sources.iter().any(|s| shown(s, vertical) && matches!(s.kind, SourceKind::ChatFeed(_)))
     }
 
     /// Sólo en macOS: aquí el portal captura lo que se ve.
@@ -565,7 +615,7 @@ impl Engine {
     pub fn set_chat_highlight(&self, chat: Option<crate::config::ChatHighlight>) {
         self.inner.chat.lock().set(chat.map(Arc::new), Instant::now());
         if self.inner.chat.lock().current.is_none() {
-            *self.inner.chat_rect.lock() = None;
+            *self.inner.chat_rect.lock() = [None; 2];
         }
     }
 
@@ -619,8 +669,9 @@ impl Engine {
     fn sync_videos(&self) {
         let scene = self.inner.scene.lock().clone();
         let from = self.inner.active_transition.lock().as_ref().map(|t| t.from.clone());
+        let vertical = self.inner.has_vertical();
         let mut wanted: HashMap<u64, (String, bool, bool)> = HashMap::new();
-        for source in from.iter().chain([&scene]).flat_map(|scene| &scene.sources).filter(|s| s.visible) {
+        for source in from.iter().chain([&scene]).flat_map(|scene| &scene.sources).filter(|s| shown(s, vertical)) {
             if let SourceKind::Video { path, looping, muted } = &source.kind {
                 wanted.insert(source.id, (path.clone(), *looping, *muted));
             }
@@ -646,10 +697,11 @@ impl Engine {
     fn sync_cameras(&self) {
         let scene = self.inner.scene.lock().clone();
         let from = self.inner.active_transition.lock().as_ref().map(|t| t.from.clone());
+        let vertical = self.inner.has_vertical();
         let wanted: std::collections::HashSet<String> = std::iter::once(&scene)
             .chain(from.as_ref())
             .flat_map(|scene| scene.sources.iter())
-            .filter(|s| s.visible)
+            .filter(|s| shown(s, vertical))
             .filter_map(|s| match &s.kind {
                 SourceKind::Camera { device_id } => Some(device_id.clone()),
                 _ => None,
@@ -660,7 +712,7 @@ impl Engine {
         for source in std::iter::once(&scene).chain(from.as_ref()).flat_map(|scene| &scene.sources) {
             let SourceKind::Camera { device_id } = &source.kind else { continue };
             let fx = &source.effects;
-            if source.visible && fx.needs_cutout() {
+            if shown(source, vertical) && fx.needs_cutout() {
                 let blur = cut.entry(device_id.clone()).or_default();
                 if fx.blur_background {
                     *blur = Some(blur.unwrap_or(0.0).max(fx.blur));
@@ -741,8 +793,9 @@ impl Engine {
     /// sistema: se hace en otro hilo.
     fn sync_screen(&self) {
         let scene = self.inner.scene.lock().clone();
+        let vertical = self.inner.has_vertical();
         let wanted = scene.sources.iter().find(|s| {
-            s.visible && matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. })
+            shown(s, vertical) && matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. })
         });
         let mut screen = self.inner.screen.lock();
         let Some(source) = wanted else {
@@ -788,7 +841,8 @@ impl Engine {
     /// resultado llega por el canal: la ruta del clip, si se guarda.
     pub fn play_replay(&self, config: &Config) -> Result<async_channel::Receiver<Result<Option<PathBuf>>>> {
         let scene = self.inner.scene.lock().clone();
-        let Some(source) = scene.sources.iter().filter(|s| s.visible).find_map(|s| match &s.kind {
+        let vertical = self.inner.has_vertical();
+        let Some(source) = scene.sources.iter().filter(|s| shown(s, vertical)).find_map(|s| match &s.kind {
             SourceKind::Replay(r) => Some(r.clone()),
             _ => None,
         }) else {
@@ -841,10 +895,7 @@ impl Engine {
         let mut guard = self.inner.scene.lock();
         let mut scene = (**guard).clone();
         if let Some(source) = scene.sources.iter_mut().find(|s| s.id == id) {
-            if canvas == Canvas::Main {
-                (source.x, source.y, source.w, source.h) = rect;
-                source.crop = crop;
-            }
+            source.set_geometry(canvas, rect, crop);
             *guard = Arc::new(scene);
         }
     }
@@ -871,9 +922,32 @@ impl Engine {
         }
     }
 
-    pub fn set_vertical(&self, _size: Option<(u32, u32)>) {}
+    /// Activa (con su tamaño) o desactiva el lienzo vertical. Mientras se emite
+    /// en vertical, no cambia.
+    pub fn set_vertical(&self, size: Option<(u32, u32)>) {
+        if self.inner.session.lock().as_ref().is_some_and(|s| s.vertical.is_some()) {
+            return;
+        }
+        if std::mem::replace(&mut *self.inner.vertical.lock(), size) == size {
+            return;
+        }
+        // Lo que sólo se veía en el vertical se abre o se cierra con él.
+        self.sync_screen();
+        self.sync_cameras();
+        self.sync_videos();
+    }
 
-    pub fn set_preview_canvases(&self, _canvases: &[Canvas]) {}
+    /// Lienzos que se ven en el preview (al menos uno; sin ninguno, el principal).
+    pub fn set_preview_canvases(&self, canvases: &[Canvas]) {
+        let mut wanted = [false; 2];
+        for canvas in canvases {
+            wanted[ix(*canvas)] = true;
+        }
+        if wanted == [false; 2] {
+            wanted[ix(Canvas::Main)] = true;
+        }
+        *self.inner.preview_canvases.lock() = wanted;
+    }
 
     pub fn restart_capture(&self, _kind: &SourceKind) {}
 
@@ -935,16 +1009,11 @@ impl Engine {
     }
 
     pub fn preview_frame(&self, canvas: Canvas) -> Option<PixelBuffer> {
-        if canvas != Canvas::Main {
-            return None;
-        }
-        self.inner.preview.lock().clone()
+        self.inner.preview.lock()[ix(canvas)].clone()
     }
 
     pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
-        if canvas == Canvas::Main {
-            *self.inner.preview_size.lock() = Some((width.max(64), height.max(64)));
-        }
+        self.inner.preview_size.lock()[ix(canvas)] = Some((width.max(64), height.max(64)));
     }
 
     pub fn preview_seen(&self) {
@@ -956,10 +1025,7 @@ impl Engine {
     }
 
     pub fn chat_rect(&self, canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
-        if canvas != Canvas::Main {
-            return None;
-        }
-        *self.inner.chat_rect.lock()
+        self.inner.chat_rect.lock()[ix(canvas)]
     }
 
     /// Tamaño en píxeles de lo que muestra una fuente (pantalla, cámara,
@@ -976,18 +1042,18 @@ impl Engine {
         self.inner.record_started.lock().is_some()
     }
 
-    /// Arranca el codificador (el de la emisión o, con `record`, uno propio
-    /// para grabar a ese bitrate) y el audio si no lo están, e instala la
+    /// Arranca el codificador de `slot` (el de la emisión de un lienzo o, con
+    /// `Slot::Record`, uno propio para grabar) a `kbps` y el audio si no lo están, e instala la
     /// salida con `install`. Un codificador nuevo se publica después de
     /// instalarla: el hilo de render no le manda nada hasta entonces, así que
     /// la salida recibe el primer keyframe (el driver iHD no deja forzar otro
     /// durante el primer GOP).
     fn with_track<R>(
-        &self, config: &Config, record: Option<u32>,
+        &self, config: &Config, slot: Slot, kbps: u32,
         install: impl FnOnce(&Arc<Hub>, &StreamInfo, &KeyframeRequester) -> Result<R>,
     ) -> Result<R> {
         let mut guard = self.inner.session.lock();
-        if let Some(track) = guard.as_mut().and_then(|s| s.track(record.is_some()).as_ref()) {
+        if let Some(track) = guard.as_mut().and_then(|s| s.track(slot).as_ref()) {
             let result = install(&track.hub, &track.info, &track.request_keyframe);
             if result.is_ok() {
                 (track.request_keyframe)(None, super::video_encoder::KeyframeNeed::Now);
@@ -996,7 +1062,14 @@ impl Engine {
         }
         // Con algo ya en marcha, el lienzo no cambia de tamaño.
         let video = if guard.is_some() { self.inner.video.lock().clone() } else { config.video.clone() };
-        let track = Track::open(&video, config, record, &self.inner.replay_secs)?;
+        let size = match slot {
+            Slot::Vertical => (config.vertical.width, config.vertical.height),
+            _ => (video.width, video.height),
+        };
+        let track = Track::open(size, video.fps, kbps, config, slot == Slot::Record, &self.inner.replay_secs)?;
+        if slot == Slot::Vertical {
+            *self.inner.vertical.lock() = Some(size);
+        }
         let fresh = guard.is_none();
         if fresh {
             *self.inner.video.lock() = video;
@@ -1005,13 +1078,13 @@ impl Engine {
             // El audio marca el inicio: sus tiempos y los del vídeo cuentan desde aquí.
             let started =
                 self.inner.mixer.start_encoding(config.output.audio_bitrate_kbps, Box::new(move |pkt| fan.push(&pkt)))?;
-            *guard = Some(Session { started, audio, stream: None, record: None });
+            *guard = Some(Session { started, audio, stream: None, vertical: None, record: None });
         }
         let Some(session) = guard.as_mut() else { bail!("sin sesión") };
         session.audio.add(&track.hub);
         match install(&track.hub, &track.info, &track.request_keyframe) {
             Ok(result) => {
-                *session.track(record.is_some()) = Some(track);
+                *session.track(slot) = Some(track);
                 Ok(result)
             }
             Err(e) => {
@@ -1031,13 +1104,13 @@ impl Engine {
         let Some(session) = guard.as_mut() else { return };
         let audio = session.audio.clone();
         let mut ended = Vec::new();
-        for slot in [&mut session.stream, &mut session.record] {
+        for slot in [&mut session.stream, &mut session.vertical, &mut session.record] {
             if let Some(track) = slot.take_if(|t| t.hub.idle()) {
                 audio.remove(&track.hub);
                 ended.push(track);
             }
         }
-        if session.stream.is_none() && session.record.is_none() {
+        if session.stream.is_none() && session.vertical.is_none() && session.record.is_none() {
             *guard = None;
             self.inner.mixer.stop_encoding();
         }
@@ -1059,20 +1132,32 @@ impl Engine {
                 "No active destinations with a server and stream key. Set them up in Settings → Stream.",
             ));
         }
-        let (main, vertical): (Vec<_>, Vec<_>) =
-            destinations.into_iter().partition(|d| config.dest_canvas(d) == Canvas::Main);
-        for dest in &vertical {
-            log::warn!("{}: el lienzo vertical todavía no está en Linux; no se emite a este destino", dest.name);
-        }
-        if main.is_empty() {
-            bail!(tr("El lienzo vertical todavía no funciona en Linux", "The vertical canvas doesn't work on Linux yet"));
-        }
-        for dest in &main {
+        for dest in &destinations {
             super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         }
+        for canvas in Canvas::ALL {
+            let dests: Vec<Destination> = destinations.iter().filter(|d| config.dest_canvas(d) == canvas).cloned().collect();
+            if dests.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.start_broadcast(config, canvas, &dests) {
+                // Un lienzo sin el otro no es lo que se pidió: se para lo ya arrancado.
+                self.stop_broadcasts();
+                return Err(e);
+            }
+        }
+        *self.inner.stream_started.lock() = Some(Instant::now());
+        Ok(())
+    }
 
+    /// Arranca la emisión de un lienzo a sus destinos.
+    fn start_broadcast(&self, config: &Config, canvas: Canvas, dests: &[Destination]) -> Result<()> {
         let workers = self.inner.output_workers.clone();
-        let (info_video, info_fps, size, audio_kbps) = self.with_track(config, None, |hub, info, request_keyframe| {
+        let kbps = match canvas {
+            Canvas::Main => config.output.video_bitrate_kbps,
+            Canvas::Vertical => config.stream_bitrate(canvas),
+        };
+        let (info_video, info_fps, size, audio_kbps) = self.with_track(config, Slot::of(canvas), kbps, |hub, info, request_keyframe| {
             let options = BroadcastOptions {
                 hevc: false,
                 auto_reconnect: config.output.auto_reconnect,
@@ -1080,20 +1165,32 @@ impl Engine {
                 video_tracks: 1,
             };
             let headers = hub.headers.lock().clone();
-            *hub.broadcaster.write() = Some(Broadcaster::start(workers, &main, options, headers, request_keyframe.clone()));
+            *hub.broadcaster.write() = Some(Broadcaster::start(workers, dests, options, headers, request_keyframe.clone()));
             hub.sync_headers();
             Ok((info.video_kbps, info.fps, (info.width, info.height), info.audio_kbps))
         })?;
-        for dest in &main {
+        for dest in dests {
             self.add_audio_rate(dest);
         }
-        *self.inner.stream_started.lock() = Some(Instant::now());
-        let names: Vec<&str> = main.iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = dests.iter().map(|d| d.name.as_str()).collect();
         log::info!(
             "Emisión iniciada: {} · {}×{}@{} · {} kbps · audio {} kbps",
             names.join(", "), size.0, size.1, info_fps, info_video, audio_kbps,
         );
         Ok(())
+    }
+
+    /// Corta la emisión de todos los lienzos y para lo que ya no usa nadie.
+    fn stop_broadcasts(&self) {
+        let hubs: Vec<_> =
+            self.inner.session.lock().iter().flat_map(|s| s.streams()).map(|(_, t)| t.hub.clone()).collect();
+        for hub in hubs {
+            let broadcaster = hub.broadcaster.write().take();
+            if let Some(b) = broadcaster {
+                b.stop();
+            }
+        }
+        self.end_idle_session();
     }
 
     /// Hilo que compone el lienzo al ritmo de los fps mientras se ve el
@@ -1106,6 +1203,7 @@ impl Engine {
             let mut gpu_tried = false;
             let mut gpu_errors = 0u32;
             let mut was_moving = false;
+            let mut had_vertical = false;
             let mut rendered = 0u32;
             let mut frame_count = 0u64;
             let mut last_beat = Instant::now();
@@ -1122,12 +1220,14 @@ impl Engine {
                 let session = inner.session.lock().as_ref().map(|s| {
                     if last_adapt.elapsed() >= ADAPT_INTERVAL {
                         last_adapt = Instant::now();
-                        if let Some(track) = &s.stream {
+                        for (_, track) in s.streams() {
                             track.adapt(last_adapt);
                         }
                     }
-                    let encoders = [&s.stream, &s.record].map(|t| t.as_ref().map(|t| t.encoder.clone()));
-                    (encoders, s.started)
+                    // Por lienzo: el principal también va a la grabación.
+                    let encoder = |t: &Option<Track>| t.as_ref().map(|t| t.encoder.clone());
+                    let encoders = [vec![encoder(&s.stream), encoder(&s.record)], vec![encoder(&s.vertical)]];
+                    (encoders.map(|e| e.into_iter().flatten().collect::<Vec<_>>()), s.started)
                 });
                 if session.is_none() && !inner.preview_visible() {
                     inner.render_fps_x100.store(0, Ordering::Relaxed);
@@ -1143,8 +1243,10 @@ impl Engine {
                 let skip_preview = eco && session.is_some() && frame_count % 2 == 1;
                 let (_, tick, next) = super::sys::video_ticks(Instant::now(), fps);
                 let scene = inner.scene.lock().clone();
+                let vertical = *inner.vertical.lock();
                 // Sólo se analiza el sonido si hay un visualizador a la vista.
-                let listens = |s: &Scene| s.sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Visualizer(_)));
+                let listens =
+                    |s: &Scene| s.sources.iter().any(|s| shown(s, vertical.is_some()) && matches!(s.kind, SourceKind::Visualizer(_)));
                 let levels = listens(&scene).then(|| {
                     let (spectrum, last) = spectrum.get_or_insert_with(|| (Spectrum::new(), Instant::now()));
                     let secs = std::mem::replace(last, Instant::now()).elapsed().as_secs_f32();
@@ -1209,54 +1311,80 @@ impl Engine {
                 }
                 was_moving = transition.is_some();
                 let from = transition.as_ref().map(|(from, t, kind)| (&**from, *t, *kind));
-                let canvas = (video.width, video.height);
                 let never_seen = inner.preview_seen_ns.load(Ordering::Relaxed) == 0;
-                let want = Want {
-                    full: session.is_some(),
-                    preview: (!skip_preview && (never_seen || inner.preview_visible()))
-                        .then(|| inner.preview_size.lock().unwrap_or(canvas)),
-                };
-                let composed = gpu.as_mut().map(|g| g.compose(&scene, from, Canvas::Main, canvas, &frames, want));
-                let composed = match composed {
-                    Some(Ok(composed)) => {
-                        gpu_errors = 0;
-                        if let Some(g) = gpu.as_ref() {
-                            *inner.chat_rect.lock() = g.chat_rect;
-                            inner.native_sizes.lock().extend(g.native_sizes.iter().map(|(k, v)| (*k, *v)));
-                        }
-                        composed
+                let previewing = !skip_preview && (never_seen || inner.preview_visible());
+                // El vertical sólo se ve si existe; si no queda ninguno, el principal.
+                let mut in_preview = *inner.preview_canvases.lock();
+                in_preview[ix(Canvas::Vertical)] &= vertical.is_some();
+                in_preview[ix(Canvas::Main)] |= !in_preview[ix(Canvas::Vertical)];
+                if vertical.is_none() && std::mem::take(&mut had_vertical) {
+                    if let Some(g) = gpu.as_mut() {
+                        g.release(Canvas::Vertical);
                     }
-                    other => {
-                        if let Some(Err(e)) = other {
-                            gpu_errors += 1;
-                            if gpu_errors.is_power_of_two() {
-                                log::warn!("Fallo del compositor en la GPU ({gpu_errors} seguidos): {e:#}");
-                            }
-                            if gpu_errors >= 30 {
-                                log::error!("El compositor en la GPU no se recupera: se sigue en la CPU");
-                                gpu = None;
-                                *inner.renderer.lock() = Renderer::Failed;
-                            }
-                        }
-                        let full = Arc::new(compositor::compose_bgra(&scene, Canvas::Main, video.width, video.height, screen));
-                        let preview = PixelBuffer::new(video.width as usize, video.height as usize, full.clone());
-                        Composed { full: Some(full), preview: Some(preview) }
-                    }
-                };
-
-                if let (Some((encoders, started)), Some(full)) = (session, composed.full)
-                    && last_tick.replace(tick) != Some(tick)
-                {
-                    // La hora en que tocaba, no la de acabar de componerlo: van a ritmo fijo.
-                    let pts = tick.saturating_duration_since(started).as_nanos() as u64;
-                    for encoder in encoders.into_iter().flatten() {
-                        encoder.push_bgra(full.clone(), pts, 1_000_000_000 / u64::from(fps));
-                    }
+                    inner.preview.lock()[ix(Canvas::Vertical)] = None;
+                    inner.chat_rect.lock()[ix(Canvas::Vertical)] = None;
                 }
-                let fresh = composed.preview.is_some_and(|new| {
-                    let old = inner.preview.lock().replace(new.clone());
-                    !old.is_some_and(|old| old.same(&new))
-                });
+                let (mut encoders, started) = session.map_or((Default::default(), None), |(e, started)| (e, Some(started)));
+                // La hora en que tocaba, no la de acabar de componerlo: van a ritmo fijo.
+                let pts = started
+                    .filter(|_| last_tick.replace(tick) != Some(tick))
+                    .map(|started| tick.saturating_duration_since(started).as_nanos() as u64);
+                let mut fresh = false;
+                for canvas in Canvas::ALL {
+                    let size = match canvas {
+                        Canvas::Main => (video.width, video.height),
+                        Canvas::Vertical => match vertical {
+                            Some(size) => size,
+                            None => continue,
+                        },
+                    };
+                    had_vertical |= canvas == Canvas::Vertical;
+                    let encoders: Vec<Arc<VideoEncoder>> = std::mem::take(&mut encoders[ix(canvas)]);
+                    let want = Want {
+                        full: !encoders.is_empty(),
+                        preview: (previewing && in_preview[ix(canvas)])
+                            .then(|| inner.preview_size.lock()[ix(canvas)].unwrap_or(size)),
+                    };
+                    if !want.full && want.preview.is_none() {
+                        continue;
+                    }
+                    let composed = gpu.as_mut().map(|g| g.compose(&scene, from, canvas, size, &frames, want));
+                    let composed = match composed {
+                        Some(Ok(composed)) => {
+                            gpu_errors = 0;
+                            if let Some(g) = gpu.as_ref() {
+                                inner.chat_rect.lock()[ix(canvas)] = g.chat_rect;
+                                inner.native_sizes.lock().extend(g.native_sizes.iter().map(|(k, v)| (*k, *v)));
+                            }
+                            composed
+                        }
+                        other => {
+                            if let Some(Err(e)) = other {
+                                gpu_errors += 1;
+                                if gpu_errors.is_power_of_two() {
+                                    log::warn!("Fallo del compositor en la GPU ({gpu_errors} seguidos): {e:#}");
+                                }
+                                if gpu_errors >= 30 {
+                                    log::error!("El compositor en la GPU no se recupera: se sigue en la CPU");
+                                    gpu = None;
+                                    *inner.renderer.lock() = Renderer::Failed;
+                                }
+                            }
+                            let full = Arc::new(compositor::compose_bgra(&scene, canvas, size.0, size.1, screen));
+                            let preview = PixelBuffer::new(size.0 as usize, size.1 as usize, full.clone());
+                            Composed { full: Some(full), preview: Some(preview) }
+                        }
+                    };
+                    if let (Some(pts), Some(full)) = (pts, composed.full) {
+                        for encoder in encoders {
+                            encoder.push_bgra(full.clone(), pts, 1_000_000_000 / u64::from(fps));
+                        }
+                    }
+                    fresh |= composed.preview.is_some_and(|new| {
+                        let old = inner.preview.lock()[ix(canvas)].replace(new.clone());
+                        !old.is_some_and(|old| old.same(&new))
+                    });
+                }
                 if fresh || last_beat.elapsed() >= PREVIEW_BEAT {
                     last_beat = Instant::now();
                     let _ = inner.preview_tx.try_send(());
@@ -1289,7 +1417,7 @@ impl Engine {
     fn add_audio_rate(&self, dest: &Destination) {
         let rate = dest.platform.audio_rate();
         let guard = self.inner.session.lock();
-        let Some((session, track)) = guard.as_ref().and_then(|s| Some((s, s.stream.as_ref()?))) else { return };
+        let Some((session, track)) = guard.as_ref().and_then(|s| Some((s, s.streams().next()?.1))) else { return };
         if rate == 48_000 {
             return;
         }
@@ -1300,23 +1428,43 @@ impl Engine {
     }
 
     pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
-        if config.dest_canvas(dest) != Canvas::Main {
-            bail!(tr("El lienzo vertical todavía no funciona en Linux", "The vertical canvas doesn't work on Linux yet"));
+        let canvas = config.dest_canvas(dest);
+        let dest = dest.for_stream();
+        let running = self.inner.session.lock().as_ref().is_some_and(|s| {
+            s.streams().any(|(c, t)| c == canvas && t.hub.broadcaster.read().is_some())
+        });
+        if !running {
+            // El primero de su lienzo con la emisión ya en marcha: arranca su codificador.
+            if !self.is_streaming() {
+                return Ok(());
+            }
+            super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
+            return self.start_broadcast(config, canvas, std::slice::from_ref(&dest));
         }
-        self.add_audio_rate(dest);
-        if let Some(track) = self.inner.session.lock().as_ref().and_then(|s| s.stream.as_ref())
+        self.add_audio_rate(&dest);
+        if let Some((_, track)) = self.inner.session.lock().as_ref().and_then(|s| s.streams().find(|(c, _)| *c == canvas))
             && let Some(b) = track.hub.broadcaster.write().as_mut()
         {
-            b.add(&dest.for_stream());
+            b.add(&dest);
         }
         Ok(())
     }
 
     pub fn remove_destination(&self, id: u64) {
-        if let Some(track) = self.inner.session.lock().as_ref().and_then(|s| s.stream.as_ref())
-            && let Some(b) = track.hub.broadcaster.write().as_mut()
-        {
-            b.remove(id);
+        let mut emptied = None;
+        if let Some(session) = self.inner.session.lock().as_ref() {
+            for (canvas, track) in session.streams() {
+                let mut broadcaster = track.hub.broadcaster.write();
+                let Some(b) = broadcaster.as_mut() else { continue };
+                // El vertical sin destinos deja de codificarse; el principal sigue hasta parar.
+                if b.remove(id) && canvas == Canvas::Vertical && b.is_empty() {
+                    emptied = broadcaster.take();
+                }
+            }
+        }
+        if let Some(b) = emptied {
+            b.stop();
+            self.end_idle_session();
         }
     }
 
@@ -1330,7 +1478,10 @@ impl Engine {
         let Some(session) = guard.as_ref() else { return false };
         let now = Instant::now();
         let cutoff = now.saturating_duration_since(session.started).as_millis() as u32;
-        let requested = session.stream.as_ref().is_some_and(|t| t.hub.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff)));
+        let mut requested = false;
+        for (_, track) in session.streams() {
+            requested |= track.hub.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff));
+        }
         if requested {
             self.inner.mixer.resync(now);
         }
@@ -1339,11 +1490,7 @@ impl Engine {
 
     pub fn stop_stream(&self) {
         let Some(started) = self.inner.stream_started.lock().take() else { return };
-        let hub = self.inner.session.lock().as_ref().and_then(|s| s.stream.as_ref()).map(|t| t.hub.clone());
-        if let Some(b) = hub.and_then(|h| h.broadcaster.write().take()) {
-            b.stop();
-        }
-        self.end_idle_session();
+        self.stop_broadcasts();
         log::info!("Emisión detenida tras {} s", started.elapsed().as_secs());
     }
 
@@ -1360,7 +1507,13 @@ impl Engine {
         let workers = &self.inner.output_workers;
         let video = if self.is_streaming() { self.inner.video.lock().clone() } else { config.video.clone() };
         let own = config.output.record_quality.bitrate_kbps(video.width, video.height, video.fps);
-        let (path, error) = self.with_track(config, own, |hub, info, request_keyframe| {
+        // Sin calidad propia va con el codificador de la emisión (que, si no está
+        // en marcha, arranca al bitrate de la emisión).
+        let (slot, kbps) = match own {
+            Some(kbps) => (Slot::Record, kbps),
+            None => (Slot::Stream, config.output.video_bitrate_kbps),
+        };
+        let (path, error) = self.with_track(config, slot, kbps, |hub, info, request_keyframe| {
             let headers = hub.headers.lock().clone();
             let recorder = Recorder::start(&config.output.record_dir, copy_info(info), headers, request_keyframe.clone(), workers)?;
             let out = (recorder.path.clone(), recorder.error.clone());
@@ -1467,32 +1620,26 @@ impl Engine {
                     stats.record_bytes = r.bytes.load(Ordering::Relaxed);
                 }
             }
-            if let Some(track) = session.stream.as_ref().or(session.record.as_ref()) {
+            if let Some(track) = session.stream.as_ref().or(session.record.as_ref()).or(session.vertical.as_ref()) {
                 stats.frames_encoded = track.encoder.frames_encoded.load(Ordering::Relaxed);
             }
-            if let Some(track) = &session.stream {
-                stats.bitrates = vec![CanvasBitrate {
-                    canvas: Canvas::Main,
+            for (canvas, track) in session.streams() {
+                let broadcaster = track.hub.broadcaster.read();
+                let Some(b) = broadcaster.as_ref() else { continue };
+                stats.bitrates.push(CanvasBitrate {
+                    canvas,
                     current: track.encoder.bitrate_kbps(),
                     target: track.info.video_kbps,
-                }];
+                });
+                stats.dests.extend(b.statuses().iter().map(|s| DestStats {
+                    id: s.id,
+                    state: Some(s.state()),
+                    kbps: s.kbps.load(Ordering::Relaxed),
+                    dropped_frames: s.dropped_frames.load(Ordering::Relaxed),
+                    total_frames: s.total_frames.load(Ordering::Relaxed),
+                }));
             }
-            if let Some(b) = session.stream.as_ref().map(|t| t.hub.broadcaster.read())
-                && let Some(b) = b.as_ref()
-            {
-                stats.dests = b
-                    .statuses()
-                    .iter()
-                    .map(|s| DestStats {
-                        id: s.id,
-                        state: Some(s.state()),
-                        kbps: s.kbps.load(Ordering::Relaxed),
-                        dropped_frames: s.dropped_frames.load(Ordering::Relaxed),
-                        total_frames: s.total_frames.load(Ordering::Relaxed),
-                    })
-                    .collect();
-                stats.total_kbps = stats.dests.iter().map(|d| d.kbps).sum();
-            }
+            stats.total_kbps = stats.dests.iter().map(|d| d.kbps).sum();
         }
         stats
     }
@@ -1526,6 +1673,10 @@ impl Inner {
             return None;
         }
         Some((transition.from.clone(), t, transition.kind))
+    }
+
+    fn has_vertical(&self) -> bool {
+        self.vertical.lock().is_some()
     }
 
     fn preview_visible(&self) -> bool {
