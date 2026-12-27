@@ -3,7 +3,7 @@
 //! (con --vertical y --late-vertical, el destino vertical entra y sale en pleno directo)
 //! [--resync] resincroniza dos veces durante la emisión de prueba.
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
-//! [--browser URL] [--effects] [--remove-bg] [--vertical] [--record-vertical] [--record-same] [--transition] [--snapshot RUTA.png]
+//! [--browser URL] [--effects] [--remove-bg] [--vertical] [--record-vertical] [--record-same] [--pause-record] [--transition] [--snapshot RUTA.png]
 //! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
 //! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--reveal] quita la cartela a mitad, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
@@ -322,6 +322,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         // Como la interfaz cada segundo: reabre cámaras y micro caídos o colgados.
         engine.check_audio_devices();
+        // --pause-record: la grabación para en el segundo tercio y sigue en el mismo archivo.
+        #[cfg(target_os = "linux")]
+        if flag(args, "--pause-record") && (i + 1 == secs / 3 || i + 1 == secs * 2 / 3) {
+            engine.set_record_paused(i + 1 == secs / 3);
+            println!("t={}s grabación en pausa: {}", i + 1, engine.is_record_paused());
+        }
         if resync && (i + 1 == secs / 3 || i + 1 == secs * 2 / 3) {
             if !engine.resync_stream() {
                 eprintln!("FALLO: ningún destino conectado para resincronizar");

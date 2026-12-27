@@ -2172,6 +2172,15 @@ impl Shell {
         let preview = cx.new(|cx| PreviewView::new(main.clone(), engine, preview_rx, meters.clone(), cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // `JOELIVE_OPEN_SETTINGS=<pestaña>`: arranca con Ajustes abierto (para capturas).
+        if let Some(tab) = std::env::var("JOELIVE_OPEN_SETTINGS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let main = main.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = main.update_in(cx, |m, window, cx| settings::open_tab(m, tab, window, cx));
+            })
+            .detach();
+        }
 
         // Twitch y YouTube: retoman las sesiones guardadas y se prepara el panel de chat.
         let (chat, twitch, youtube) = {
