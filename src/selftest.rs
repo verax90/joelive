@@ -202,6 +202,9 @@ pub fn run(args: &[String]) -> i32 {
         config.audio.mic_enabled = true;
         config.audio.mic_device = arg_value(args, "--mic-id");
     }
+    if flag(args, "--system-audio") {
+        config.audio.system_enabled = true;
+    }
     if flag(args, "--record-same") {
         config.output.record_quality = crate::config::RecordQuality::SameAsStream;
     }

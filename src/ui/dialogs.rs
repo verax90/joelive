@@ -2170,6 +2170,10 @@ impl Render for SourceEditor {
                 let audio = &main.read(cx).config.audio;
                 !audio.system_enabled && !audio.mic_enabled
             });
+        // En Linux la página suena por la salida del equipo: sin capturarla, el directo no la oye.
+        let web_silent = cfg!(target_os = "linux")
+            && matches!(kind, Some(SourceKind::Browser(_)))
+            && main.as_ref().is_some_and(|main| !main.read(cx).config.audio.system_enabled);
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         // Formatos de la cámara elegida: se vuelven a leer si cambia (también al deshacer).
         if let Some(SourceKind::Camera { device_id }) = kind
@@ -2232,6 +2236,15 @@ impl Render for SourceEditor {
             })
             .when_some(self.path.as_ref(), |el, path| el.child(row(tr("Archivo", "File"), Input::new(path), app)))
             .children(browser_rows)
+            .when(web_silent, |el| {
+                el.child(hint(
+                    tr(
+                        "El sonido de la página sale por los altavoces: para que entre en el directo, activa el audio del sistema en el mezclador.",
+                        "The page's sound plays through your speakers: turn on system audio in the mixer to send it to the stream.",
+                    ),
+                    app,
+                ))
+            })
             .when_some(video, |el, (looping, muted)| {
                 el.child(row(
                     tr("Reproducción", "Playback"),

@@ -41,7 +41,16 @@ view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
 view.set_size_request(width, height)
 # Fuera de pantalla no hay contexto de OpenGL: la página se pinta por software.
 view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
+# WebKit no deja arrancar el audio ni el vídeo de una página que no está en una
+# ventana de verdad, y una fuera de pantalla no le cuenta. Se le presenta
+# primero una ventana normal, que nunca se muestra, y se le oculta la mudanza.
+anchor = Gtk.Window()
+anchor.add(view)
+anchor.realize()
+hidden_move = view.connect("hierarchy-changed", lambda w, _old: w.stop_emission_by_name("hierarchy-changed"))
+anchor.remove(view)
 window.add(view)
+view.disconnect(hidden_move)
 window.show_all()
 
 frame_file = os.open(frame_path, os.O_WRONLY)
