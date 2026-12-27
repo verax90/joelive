@@ -260,7 +260,12 @@ struct Session {
     vertical: Option<Track>,
     /// El de la grabación con calidad propia.
     record: Option<Track>,
+    /// El de la grabación del lienzo vertical con calidad propia.
+    record_vertical: Option<Track>,
 }
+
+/// Donde el hilo de un grabador deja su fallo.
+type RecordError = Arc<Mutex<Option<String>>>;
 
 /// Cada codificador de vídeo de una sesión.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +273,7 @@ enum Slot {
     Stream,
     Vertical,
     Record,
+    RecordVertical,
 }
 
 impl Slot {
@@ -286,7 +292,13 @@ impl Session {
             Slot::Stream => &mut self.stream,
             Slot::Vertical => &mut self.vertical,
             Slot::Record => &mut self.record,
+            Slot::RecordVertical => &mut self.record_vertical,
         }
+    }
+
+    /// Todos los codificadores en marcha.
+    fn tracks(&self) -> impl Iterator<Item = &Track> {
+        [&self.stream, &self.vertical, &self.record, &self.record_vertical].into_iter().flatten()
     }
 
     /// Los que emiten: el del lienzo principal y el del vertical.
@@ -509,7 +521,8 @@ struct Inner {
     /// Lo que suman las pausas ya terminadas y cuándo empezó la que está en curso.
     record_pauses: Mutex<(Duration, Option<Instant>)>,
     last_record_path: Mutex<Option<PathBuf>>,
-    last_record_error: Mutex<Arc<Mutex<Option<String>>>>,
+    /// El fallo de cada archivo de la grabación (el principal y el vertical).
+    last_record_errors: Mutex<Vec<RecordError>>,
     output_workers: OutputWorkers,
     render_fps_x100: AtomicU32,
     frames_lagged: AtomicU64,
@@ -567,7 +580,7 @@ impl Engine {
             record_started: Mutex::default(),
             record_pauses: Mutex::default(),
             last_record_path: Mutex::default(),
-            last_record_error: Mutex::default(),
+            last_record_errors: Mutex::default(),
             output_workers: OutputWorkers::default(),
             render_fps_x100: AtomicU32::new(0),
             frames_lagged: AtomicU64::new(0),
@@ -923,9 +936,9 @@ impl Engine {
     }
 
     /// Activa (con su tamaño) o desactiva el lienzo vertical. Mientras se emite
-    /// en vertical, no cambia.
+    /// o se graba en vertical, no cambia.
     pub fn set_vertical(&self, size: Option<(u32, u32)>) {
-        if self.inner.session.lock().as_ref().is_some_and(|s| s.vertical.is_some()) {
+        if self.inner.session.lock().as_ref().is_some_and(|s| s.vertical.is_some() || s.record_vertical.is_some()) {
             return;
         }
         if std::mem::replace(&mut *self.inner.vertical.lock(), size) == size {
@@ -1062,12 +1075,16 @@ impl Engine {
         }
         // Con algo ya en marcha, el lienzo no cambia de tamaño.
         let video = if guard.is_some() { self.inner.video.lock().clone() } else { config.video.clone() };
-        let size = match slot {
-            Slot::Vertical => (config.vertical.width, config.vertical.height),
-            _ => (video.width, video.height),
+        let upright = matches!(slot, Slot::Vertical | Slot::RecordVertical);
+        // Con el otro codificador del vertical ya en marcha, su tamaño es el que hay.
+        let live_vertical = guard.as_ref().and_then(|s| s.vertical.as_ref().or(s.record_vertical.as_ref())).map(|t| (t.info.width, t.info.height));
+        let size = match upright {
+            true => live_vertical.unwrap_or((config.vertical.width, config.vertical.height)),
+            false => (video.width, video.height),
         };
-        let track = Track::open(size, video.fps, kbps, config, slot == Slot::Record, &self.inner.replay_secs)?;
-        if slot == Slot::Vertical {
+        let own_quality = matches!(slot, Slot::Record | Slot::RecordVertical);
+        let track = Track::open(size, video.fps, kbps, config, own_quality, &self.inner.replay_secs)?;
+        if upright {
             *self.inner.vertical.lock() = Some(size);
         }
         let fresh = guard.is_none();
@@ -1078,7 +1095,7 @@ impl Engine {
             // El audio marca el inicio: sus tiempos y los del vídeo cuentan desde aquí.
             let started =
                 self.inner.mixer.start_encoding(config.output.audio_bitrate_kbps, Box::new(move |pkt| fan.push(&pkt)))?;
-            *guard = Some(Session { started, audio, stream: None, vertical: None, record: None });
+            *guard = Some(Session { started, audio, stream: None, vertical: None, record: None, record_vertical: None });
         }
         let Some(session) = guard.as_mut() else { bail!("sin sesión") };
         session.audio.add(&track.hub);
@@ -1104,13 +1121,13 @@ impl Engine {
         let Some(session) = guard.as_mut() else { return };
         let audio = session.audio.clone();
         let mut ended = Vec::new();
-        for slot in [&mut session.stream, &mut session.vertical, &mut session.record] {
+        for slot in [&mut session.stream, &mut session.vertical, &mut session.record, &mut session.record_vertical] {
             if let Some(track) = slot.take_if(|t| t.hub.idle()) {
                 audio.remove(&track.hub);
                 ended.push(track);
             }
         }
-        if session.stream.is_none() && session.vertical.is_none() && session.record.is_none() {
+        if session.tracks().next().is_none() {
             *guard = None;
             self.inner.mixer.stop_encoding();
         }
@@ -1224,9 +1241,12 @@ impl Engine {
                             track.adapt(last_adapt);
                         }
                     }
-                    // Por lienzo: el principal también va a la grabación.
+                    // Por lienzo: cada uno va también a su grabación.
                     let encoder = |t: &Option<Track>| t.as_ref().map(|t| t.encoder.clone());
-                    let encoders = [vec![encoder(&s.stream), encoder(&s.record)], vec![encoder(&s.vertical)]];
+                    let encoders = [
+                        vec![encoder(&s.stream), encoder(&s.record)],
+                        vec![encoder(&s.vertical), encoder(&s.record_vertical)],
+                    ];
                     (encoders.map(|e| e.into_iter().flatten().collect::<Vec<_>>()), s.started)
                 });
                 if session.is_none() && !inner.preview_visible() {
@@ -1496,7 +1516,8 @@ impl Engine {
 
     /// Graba el lienzo principal en MP4 (H.264 + AAC) en la carpeta de los
     /// ajustes, con un codificador propio o, con la calidad «Igual que la
-    /// emisión», con el de la emisión.
+    /// emisión», con el de la emisión. Con el lienzo vertical y su grabación
+    /// activados, el vertical va a un segundo archivo, al lado («… vertical.mp4»).
     pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
         if !self.inner.running.load(Ordering::Relaxed) {
             bail!(tr("Joelive se está cerrando", "Joelive is closing"));
@@ -1504,29 +1525,56 @@ impl Engine {
         if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
             return Ok(path);
         }
-        let workers = &self.inner.output_workers;
-        let video = if self.is_streaming() { self.inner.video.lock().clone() } else { config.video.clone() };
-        let own = config.output.record_quality.bitrate_kbps(video.width, video.height, video.fps);
-        // Sin calidad propia va con el codificador de la emisión (que, si no está
-        // en marcha, arranca al bitrate de la emisión).
-        let (slot, kbps) = match own {
-            Some(kbps) => (Slot::Record, kbps),
-            None => (Slot::Stream, config.output.video_bitrate_kbps),
-        };
-        let (path, error) = self.with_track(config, slot, kbps, |hub, info, request_keyframe| {
-            let headers = hub.headers.lock().clone();
-            let recorder = Recorder::start(&config.output.record_dir, copy_info(info), headers, request_keyframe.clone(), workers)?;
-            let out = (recorder.path.clone(), recorder.error.clone());
-            *hub.recorder.write() = Some(recorder);
-            hub.sync_headers();
-            Ok(out)
-        })?;
-        *self.inner.last_record_error.lock() = error;
+        let (path, error) = self.record_canvas(config, Canvas::Main, None)?;
+        let mut errors = vec![error];
+        if config.vertical.enabled && config.vertical.record {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let upright = path.with_file_name(format!("{stem} vertical.mp4"));
+            match self.record_canvas(config, Canvas::Vertical, Some(upright)) {
+                Ok((upright, error)) => {
+                    errors.push(error);
+                    log::info!("Grabando el vertical en {}", upright.display());
+                }
+                Err(e) => {
+                    // Una sin la otra no es lo que se pidió: se para la ya arrancada.
+                    self.stop_record();
+                    return Err(e.context(tr("No se pudo grabar el lienzo vertical", "Could not record the vertical canvas")));
+                }
+            }
+        }
+        *self.inner.last_record_errors.lock() = errors;
         *self.inner.record_started.lock() = Some(Instant::now());
         *self.inner.record_pauses.lock() = Default::default();
         *self.inner.last_record_path.lock() = Some(path.clone());
         log::info!("Grabando en {}", path.display());
         Ok(path)
+    }
+
+    /// Pone un grabador a un lienzo: en `path` o, sin él, en un archivo nuevo.
+    fn record_canvas(&self, config: &Config, canvas: Canvas, path: Option<PathBuf>) -> Result<(PathBuf, RecordError)> {
+        let workers = &self.inner.output_workers;
+        let video = if self.inner.session.lock().is_some() { self.inner.video.lock().clone() } else { config.video.clone() };
+        let (size, stream_kbps, own_slot) = match canvas {
+            Canvas::Main => ((video.width, video.height), config.output.video_bitrate_kbps, Slot::Record),
+            Canvas::Vertical => {
+                ((config.vertical.width, config.vertical.height), config.stream_bitrate(canvas), Slot::RecordVertical)
+            }
+        };
+        // Sin calidad propia va con el codificador de la emisión (que, si no está
+        // en marcha, arranca al bitrate de la emisión).
+        let (slot, kbps) = match config.output.record_quality.bitrate_kbps(size.0, size.1, video.fps) {
+            Some(kbps) => (own_slot, kbps),
+            None => (Slot::of(canvas), stream_kbps),
+        };
+        self.with_track(config, slot, kbps, |hub, info, request_keyframe| {
+            let headers = hub.headers.lock().clone();
+            let recorder =
+                Recorder::start_as(&config.output.record_dir, path, copy_info(info), headers, request_keyframe.clone(), workers)?;
+            let out = (recorder.path.clone(), recorder.error.clone());
+            *hub.recorder.write() = Some(recorder);
+            hub.sync_headers();
+            Ok(out)
+        })
     }
 
     /// Pausa o reanuda la grabación: el archivo sigue siendo uno, sin el trozo de en medio.
@@ -1535,13 +1583,15 @@ impl Engine {
             return;
         }
         let guard = self.inner.session.lock();
-        let Some(track) =
-            guard.iter().flat_map(|s| [&s.record, &s.stream]).flatten().find(|t| t.hub.recorder.read().is_some())
-        else {
+        let tracks: Vec<&Track> =
+            guard.iter().flat_map(|s| s.tracks()).filter(|t| t.hub.recorder.read().is_some()).collect();
+        if tracks.is_empty() {
             return;
-        };
-        if let Some(recorder) = track.hub.recorder.read().as_ref() {
-            recorder.set_paused(paused);
+        }
+        for track in &tracks {
+            if let Some(recorder) = track.hub.recorder.read().as_ref() {
+                recorder.set_paused(paused);
+            }
         }
         let mut pauses = self.inner.record_pauses.lock();
         if paused {
@@ -1551,7 +1601,9 @@ impl Engine {
             let last = pauses.1.take().map_or(Duration::ZERO, |since| since.elapsed());
             pauses.0 += last;
             // Se sigue en un keyframe: se pide ya para no perder el principio.
-            (track.request_keyframe)(None, super::video_encoder::KeyframeNeed::Now);
+            for track in &tracks {
+                (track.request_keyframe)(None, super::video_encoder::KeyframeNeed::Now);
+            }
             log::info!("Grabación reanudada");
         }
     }
@@ -1560,20 +1612,24 @@ impl Engine {
         self.inner.record_pauses.lock().1.is_some()
     }
 
+    /// Para la grabación y devuelve el archivo del lienzo principal.
     pub fn stop_record(&self) -> Option<PathBuf> {
+        // Primero el principal: su archivo es el que se devuelve.
         let hubs: Vec<_> = self
             .inner
             .session
             .lock()
             .as_ref()
-            .map(|s| [&s.record, &s.stream].into_iter().flatten().map(|t| t.hub.clone()).collect())
+            .map(|s| {
+                [&s.record, &s.stream, &s.record_vertical, &s.vertical].into_iter().flatten().map(|t| t.hub.clone()).collect()
+            })
             .unwrap_or_default();
         // Al soltar el grabador se cierra su canal: su hilo drena la cola y cierra el MP4.
-        let path = hubs.iter().find_map(|h| h.recorder.write().take()).map(|r| r.path);
+        let paths: Vec<PathBuf> = hubs.iter().filter_map(|h| h.recorder.write().take()).map(|r| r.path).collect();
         *self.inner.record_started.lock() = None;
         *self.inner.record_pauses.lock() = Default::default();
         self.end_idle_session();
-        path
+        paths.into_iter().next()
     }
 
     pub fn levels(&self) -> Levels {
@@ -1613,11 +1669,11 @@ impl Engine {
                 started.elapsed().saturating_sub(paused + since.map_or(Duration::ZERO, |s| s.elapsed())).as_secs();
         }
         stats.replaying = self.inner.replay_opening.load(Ordering::Relaxed) || self.inner.replay.lock().is_some();
-        stats.record_error = self.inner.last_record_error.lock().lock().clone();
+        stats.record_error = self.inner.last_record_errors.lock().iter().find_map(|e| e.lock().clone());
         if let Some(session) = self.inner.session.lock().as_ref() {
-            for track in [&session.stream, &session.record].into_iter().flatten() {
+            for track in session.tracks() {
                 if let Some(r) = track.hub.recorder.read().as_ref() {
-                    stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                    stats.record_bytes += r.bytes.load(Ordering::Relaxed);
                 }
             }
             if let Some(track) = session.stream.as_ref().or(session.record.as_ref()).or(session.vertical.as_ref()) {

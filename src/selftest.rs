@@ -3,7 +3,7 @@
 //! (con --vertical y --late-vertical, el destino vertical entra y sale en pleno directo)
 //! [--resync] resincroniza dos veces durante la emisión de prueba.
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
-//! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
+//! [--browser URL] [--effects] [--remove-bg] [--vertical] [--record-vertical] [--record-same] [--transition] [--snapshot RUTA.png]
 //! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
 //! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--reveal] quita la cartela a mitad, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
@@ -199,11 +199,15 @@ pub fn run(args: &[String]) -> i32 {
         config.audio.mic_enabled = true;
         config.audio.mic_device = arg_value(args, "--mic-id");
     }
+    if flag(args, "--record-same") {
+        config.output.record_quality = crate::config::RecordQuality::SameAsStream;
+    }
     if flag(args, "--vertical") {
         config.vertical.enabled = true;
         config.vertical.width = height;
         config.vertical.height = width;
         config.vertical.bitrate_kbps = kbps;
+        config.vertical.record = flag(args, "--record-vertical");
     }
     config.active_scene = scene.id;
     config.scenes = vec![scene];

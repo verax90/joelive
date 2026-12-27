@@ -1145,6 +1145,21 @@ impl SettingsView {
                 Input::new(&self.vertical_bitrate).small().w(px(120.)),
                 cx,
             ));
+            vertical_rows.push(row(
+                tr("Grabar también el vertical", "Record the vertical canvas too"),
+                Some(tr(
+                    "Al grabar, guarda el lienzo vertical en un segundo archivo junto al principal, listo para Shorts, Reels o TikTok.",
+                    "When recording, saves the vertical canvas to a second file next to the main one, ready for Shorts, Reels or TikTok.",
+                )),
+                Switch::new("vertical-record")
+                    .checked(vertical.record)
+                    .disabled(live)
+                    .on_change(on(main, |m, on: &bool, _, cx| {
+                        m.config.vertical.record = *on;
+                        m.vertical_changed(cx);
+                    })),
+                cx,
+            ));
         }
         v_flex()
             .gap_6()

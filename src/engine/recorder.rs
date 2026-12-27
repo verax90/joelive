@@ -55,8 +55,21 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn start(
         dir: &str,
+        info: StreamInfo,
+        headers: Headers,
+        request_keyframe: super::video_encoder::KeyframeRequester,
+        workers: &OutputWorkers,
+    ) -> Result<Self> {
+        Self::start_as(dir, None, info, headers, request_keyframe, workers)
+    }
+
+    /// Como `start`, con el archivo que se pide (`None`: uno nuevo con la fecha).
+    pub fn start_as(
+        dir: &str,
+        path: Option<PathBuf>,
         info: StreamInfo,
         headers: Headers,
         request_keyframe: super::video_encoder::KeyframeRequester,
@@ -65,7 +78,7 @@ impl Recorder {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
-        let path = unique_path(dir_path, "mp4");
+        let path = path.unwrap_or_else(|| unique_path(dir_path, "mp4"));
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;

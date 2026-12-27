@@ -459,11 +459,13 @@ pub struct VerticalSettings {
     pub width: u32,
     pub height: u32,
     pub bitrate_kbps: u32,
+    /// Al grabar, un segundo archivo con el lienzo vertical.
+    pub record: bool,
 }
 
 impl Default for VerticalSettings {
     fn default() -> Self {
-        Self { enabled: false, width: 1080, height: 1920, bitrate_kbps: 6000 }
+        Self { enabled: false, width: 1080, height: 1920, bitrate_kbps: 6000, record: false }
     }
 }
 
