@@ -70,6 +70,41 @@ struct Tex {
     frame: Option<Arc<Vec<u8>>>,
 }
 
+/// Desde este tamaño, un fotograma se sube por un búfer propio que se reutiliza.
+const UPLOAD_POOL_MIN: u64 = 1 << 20;
+/// Búferes de subida que se guardan listos, como mucho.
+const UPLOAD_POOL_MAX: usize = 6;
+
+/// Búferes de subida de los fotogramas grandes (cámaras, pantalla, vídeos,
+/// páginas web). `Queue::write_texture` reserva memoria de la GPU nueva en
+/// cada llamada y, según cómo caiga su reparto, el sistema tarda decenas de
+/// milisegundos en prepararla (se vio con 8 MB por fotograma en Intel): aquí
+/// se escriben siempre los mismos, que vuelven a mapearse cuando la GPU acaba.
+#[derive(Default)]
+struct Uploads {
+    /// Mapeados y listos para escribir.
+    ready: Arc<parking_lot::Mutex<Vec<wgpu::Buffer>>>,
+    /// Usados en las órdenes aún sin enviar.
+    used: Vec<wgpu::Buffer>,
+    /// Las copias a las texturas, que se envían antes que el fotograma.
+    encoder: Option<wgpu::CommandEncoder>,
+}
+
+impl Uploads {
+    /// Tras enviar las órdenes: los búferes usados se piden de vuelta.
+    fn recycle(&mut self) {
+        for buffer in self.used.drain(..) {
+            let (ready, back) = (self.ready.clone(), buffer.clone());
+            buffer.slice(..).map_async(wgpu::MapMode::Write, move |result| {
+                let mut ready = ready.lock();
+                if result.is_ok() && ready.len() < UPLOAD_POOL_MAX {
+                    ready.push(back);
+                }
+            });
+        }
+    }
+}
+
 /// Qué textura usa cada rectángulo (se resuelve después de preparar todas).
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum TexKey {
@@ -251,6 +286,7 @@ pub struct GpuCompositor {
     /// Por lienzo: [principal, vertical].
     surfaces: [Surface; 2],
     writes: std::cell::Cell<u64>,
+    uploads: Uploads,
     started: std::time::Instant,
     textures: HashMap<TexKey, Option<Tex>>,
     /// Tarjetas de cuenta atrás guardadas, de la más antigua a la más nueva.
@@ -274,6 +310,8 @@ pub struct GpuCompositor {
 struct Timings {
     frames: u32,
     prepare: std::time::Duration,
+    upload: std::time::Duration,
+    submit: std::time::Duration,
     gpu_wait: std::time::Duration,
     copy_out: std::time::Duration,
     since: Option<std::time::Instant>,
@@ -286,8 +324,10 @@ impl Timings {
         if since.elapsed() >= std::time::Duration::from_secs(1) {
             let n = self.frames.max(1);
             log::info!(
-                "GPU por fotograma: preparar {:.2} ms · esperar a la GPU {:.2} ms · copiar {:.2} ms ({n} fotogramas)",
+                "GPU por fotograma: preparar {:.2} ms (subir {:.2}, enviar {:.2}) · esperar a la GPU {:.2} ms · copiar {:.2} ms ({n} fotogramas)",
                 self.prepare.as_secs_f64() * 1000.0 / f64::from(n),
+                self.upload.as_secs_f64() * 1000.0 / f64::from(n),
+                self.submit.as_secs_f64() * 1000.0 / f64::from(n),
                 self.gpu_wait.as_secs_f64() * 1000.0 / f64::from(n),
                 self.copy_out.as_secs_f64() * 1000.0 / f64::from(n),
             );
@@ -410,6 +450,7 @@ impl GpuCompositor {
             uniforms: None,
             surfaces: Default::default(),
             writes: Default::default(),
+            uploads: Uploads::default(),
             started: std::time::Instant::now(),
             textures: HashMap::new(),
             cards: Default::default(),
@@ -468,6 +509,53 @@ impl GpuCompositor {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(tex.width * 4), rows_per_image: Some(tex.height) },
             wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
         );
+    }
+
+    /// Como `write`, para lo que cambia en cada fotograma: por un búfer que se reutiliza.
+    fn write_frame(&mut self, tex: &Tex, data: &[u8]) {
+        let row = tex.width * 4;
+        let size = u64::from(row) * u64::from(tex.height);
+        // Las copias desde un búfer piden filas alineadas; lo pequeño no merece la pena.
+        if size < UPLOAD_POOL_MIN || row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0 || data.len() as u64 != size {
+            return self.write(tex, data);
+        }
+        let pooled = {
+            let mut ready = self.uploads.ready.lock();
+            ready.iter().position(|b| b.size() == size).map(|i| ready.swap_remove(i))
+        };
+        let buffer = pooled.unwrap_or_else(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("joelive-upload"),
+                size,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+        });
+        match buffer.slice(..).get_mapped_range_mut() {
+            Ok(mut mapped) => mapped.copy_from_slice(data),
+            // No debería pasar; por el camino de siempre y el búfer se descarta.
+            Err(_) => return self.write(tex, data),
+        }
+        buffer.unmap();
+        self.writes.set(self.writes.get() + 1);
+        let device = &self.device;
+        let encoder = self.uploads.encoder.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("joelive-uploads") })
+        });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(tex.height) },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
+        );
+        self.uploads.used.push(buffer);
     }
 
     fn ensure_target(&mut self, canvas: Canvas, width: u32, height: u32) {
@@ -565,7 +653,7 @@ impl GpuCompositor {
         let mut tex = match self.textures.remove(&key) {
             Some(Some(tex)) if same_size(&tex) => {
                 if !tex.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame.bgra)) {
-                    self.write(&tex, &frame.bgra);
+                    self.write_frame(&tex, &frame.bgra);
                 }
                 tex
             }
@@ -766,7 +854,7 @@ impl GpuCompositor {
                     TexKey::Cutout(device_id.clone())
                 }
                 SourceKind::Camera { device_id } if frames.cameras.contains_key(device_id) => TexKey::Camera(device_id.clone()),
-                SourceKind::Video { .. } if frames.videos.contains_key(&source.id) => TexKey::Video(source.id),
+                SourceKind::Video { .. } | SourceKind::Browser(_) if frames.videos.contains_key(&source.id) => TexKey::Video(source.id),
                 SourceKind::Image { path } => {
                     self.ensure_image(path);
                     TexKey::Image(path.clone())
@@ -872,6 +960,7 @@ impl GpuCompositor {
             Some((frame, _)) => self.update_frame(TexKey::Replay, frame),
             None => drop(self.textures.remove(&TexKey::Replay)),
         }
+        let t_up = std::time::Instant::now();
         let full = [-1.0, 1.0, 1.0, -1.0];
         let whole = [0.0, 0.0, 1.0, 1.0];
         // Pase al lienzo aparte (sólo en el fundido cruzado) y pase al lienzo.
@@ -923,7 +1012,13 @@ impl GpuCompositor {
         }
         let have_preview = |size| surface.last_read.preview.as_ref().is_some_and(|p| (p.width() as u32, p.height() as u32) == size);
         if (!want_full || surface.last_read.full.is_some()) && preview.is_none_or(have_preview) && surface.last.as_ref() == Some(&signature) {
-            return Ok(surface.last_read.clone());
+            let same = surface.last_read.clone();
+            // Lo subido para una textura que este lienzo no usa no se queda sin enviar.
+            if let Some(uploads) = self.uploads.encoder.take() {
+                self.queue.submit(std::iter::once(uploads.finish()));
+                self.uploads.recycle();
+            }
+            return Ok(same);
         }
         // Si algo falla a medias, el siguiente se pinta entero.
         surface.last = None;
@@ -964,7 +1059,11 @@ impl GpuCompositor {
             drop(pass);
             readback.copy(&mut encoder);
         }
-        let submission = self.queue.submit(std::iter::once(encoder.finish()));
+        let t_sub = std::time::Instant::now();
+        // Primero lo subido: el fotograma lee esas texturas.
+        let uploads = self.uploads.encoder.take().map(|uploads| uploads.finish());
+        let submission = self.queue.submit(uploads.into_iter().chain([encoder.finish()]));
+        self.uploads.recycle();
         let t1 = std::time::Instant::now();
         let full_ready = want_full.then(|| target.readback.map());
         let small_ready = small.map(|(_, readback)| (readback, readback.map()));
@@ -984,6 +1083,8 @@ impl GpuCompositor {
         };
         if let Some(t) = self.timings.as_mut() {
             t.prepare += t1 - t0;
+            t.upload += t_up - t0;
+            t.submit += t1 - t_sub;
             t.gpu_wait += t2 - t1;
             t.copy_out += t2.elapsed();
             t.report();
