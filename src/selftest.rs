@@ -3,7 +3,7 @@
 //! (con --vertical y --late-vertical, el destino vertical entra y sale en pleno directo)
 //! [--resync] resincroniza dos veces durante la emisión de prueba.
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
-//! [--browser URL] [--effects] [--remove-bg] [--vertical] [--record-vertical] [--record-same] [--pause-record] [--transition] [--snapshot RUTA.png]
+//! [--browser URL] [--browser-full] [--effects] [--remove-bg] [--vertical] [--record-vertical] [--record-same] [--pause-record] [--transition] [--snapshot RUTA.png]
 //! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
 //! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--reveal] quita la cartela a mitad, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
@@ -175,6 +175,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     if let Some(url) = arg_value(args, "--browser") {
         let mut browser = crate::config::BrowserSource { url, width: 1280, height: 720, ..Default::default() };
+        if flag(args, "--browser-full") {
+            (browser.width, browser.height) = (width, height);
+        }
         if let Some(fps) = arg_value(args, "--browser-fps").and_then(|v| v.parse().ok()) {
             browser.fps = fps;
         }

@@ -10,6 +10,7 @@
 //! salvo que se elija el de la emisión; cada uno reparte por su `Hub`. Todavía sin Enhanced
 //! Broadcasting.
 
+use super::browser::BrowserPage;
 use super::video::VideoPlayer;
 use super::audio::Mixer;
 use super::camera::CameraCapture;
@@ -530,6 +531,8 @@ struct Inner {
     cameras: Mutex<HashMap<String, CameraSlot>>,
     /// Vídeos de la escena, por id de fuente. `None`: no se pudo abrir (con su ruta).
     videos: Mutex<HashMap<u64, (String, Option<VideoPlayer>)>>,
+    /// Páginas web de la escena, por id de fuente.
+    browsers: Mutex<HashMap<u64, BrowserPage>>,
     /// Recorte de la persona de las cámaras con «Quitar el fondo», por id.
     cutouts: Mutex<HashMap<String, super::segment::Cutter>>,
     replay: Mutex<Option<Replay>>,
@@ -587,6 +590,7 @@ impl Engine {
             screen: Mutex::default(),
             cameras: Mutex::default(),
             videos: Mutex::default(),
+            browsers: Mutex::default(),
             cutouts: Mutex::default(),
             audio: Mutex::default(),
             renderer: Mutex::default(),
@@ -701,6 +705,27 @@ impl Engine {
                         .ok();
                     videos.insert(id, (path, player));
                 }
+            }
+        }
+        drop(videos);
+        // Las páginas web, igual: abiertas sólo mientras se ven.
+        let wanted: HashMap<u64, &crate::config::BrowserSource> = from
+            .iter()
+            .chain([&scene])
+            .flat_map(|scene| &scene.sources)
+            .filter(|s| shown(s, vertical))
+            .filter_map(|s| match &s.kind {
+                SourceKind::Browser(b) => Some((s.id, b)),
+                _ => None,
+            })
+            .collect();
+        let mut browsers = self.inner.browsers.lock();
+        browsers.retain(|id, page| wanted.get(id).is_some_and(|b| **b == page.source));
+        for (id, source) in wanted {
+            if !browsers.contains_key(&id)
+                && let Some(page) = BrowserPage::start(source)
+            {
+                browsers.insert(id, page);
             }
         }
     }
@@ -962,7 +987,13 @@ impl Engine {
         *self.inner.preview_canvases.lock() = wanted;
     }
 
-    pub fn restart_capture(&self, _kind: &SourceKind) {}
+    /// «Recargar» de una fuente de navegador: vuelve a cargar su página.
+    pub fn restart_capture(&self, kind: &SourceKind) {
+        let SourceKind::Browser(source) = kind else { return };
+        for page in self.inner.browsers.lock().values().filter(|p| p.source == *source) {
+            page.reload();
+        }
+    }
 
     pub fn apply_audio(&self, audio: &AudioSettings) {
         let mixer = &self.inner.mixer;
@@ -1005,7 +1036,12 @@ impl Engine {
         let screen_ok = self.inner.screen.lock().capture.as_ref().is_some_and(|c| c.frames.load(Ordering::Relaxed) > 0);
         let cameras = self.inner.cameras.lock();
         let videos = self.inner.videos.lock();
+        let browsers = self.inner.browsers.lock();
         let health = |id: u64, kind: &SourceKind| match kind {
+            SourceKind::Browser(_) => match browsers.get(&id) {
+                Some(page) if page.frames() > 0 => FrameHealth::Ok,
+                _ => FrameHealth::Missing,
+            },
             SourceKind::Video { .. } => match videos.get(&id) {
                 Some((_, Some(player))) if player.frames.load(Ordering::Relaxed) > 0 => FrameHealth::Ok,
                 _ => FrameHealth::Missing,
@@ -1295,7 +1331,14 @@ impl Engine {
                             _ => None,
                         })
                         .collect(),
-                    videos: inner.videos.lock().iter().filter_map(|(id, (_, v))| Some((*id, v.as_ref()?.latest()?))).collect(),
+                    // Las páginas web van con los vídeos: una imagen por fuente.
+                    videos: inner
+                        .videos
+                        .lock()
+                        .iter()
+                        .filter_map(|(id, (_, v))| Some((*id, v.as_ref()?.latest()?)))
+                        .chain(inner.browsers.lock().iter().filter_map(|(id, page)| Some((*id, page.latest()?))))
+                        .collect(),
                     cutouts: inner.cutouts.lock().iter().filter_map(|(id, c)| Some((id.clone(), c.latest()?))).collect(),
                     chat: inner.chat.lock().shown(Instant::now()),
                     // Las de prueba del editor no salen en un directo ni en una
@@ -1711,6 +1754,7 @@ impl Engine {
         self.inner.screen.lock().capture = None;
         self.inner.cameras.lock().clear();
         self.inner.videos.lock().clear();
+        self.inner.browsers.lock().clear();
         self.stop_replay();
         *self.inner.audio.lock() = AudioSessions::default();
         self.inner.mixer.shutdown();
