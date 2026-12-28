@@ -143,25 +143,28 @@ pub struct AudioCapture {
     pipeline: gst::Pipeline,
 }
 
+/// Bloques cortos: el retardo de la captura se nota en el directo.
+const PULSE_TIMING: &str = "buffer-time=40000 latency-time=10000";
+
 impl AudioCapture {
     /// `device`: `node.name` de un micro; `None`, el micro por defecto.
     pub fn microphone(device: Option<&str>, input: Arc<AudioInput>) -> Result<Self> {
         let source = match device {
-            Some(id) => format!("pulsesrc device={}", quote(id)),
-            None => "pulsesrc".to_string(),
+            Some(id) => format!("pulsesrc device={} {PULSE_TIMING}", quote(id)),
+            None => format!("pulsesrc {PULSE_TIMING}"),
         };
         Self::start(&source, input, "micrófono")
     }
 
     /// Lo que suena en el equipo: el monitor de la salida por defecto.
     pub fn system(input: Arc<AudioInput>) -> Result<Self> {
-        Self::start("pulsesrc device=@DEFAULT_MONITOR@", input, "audio del sistema")
+        Self::start(&format!("pulsesrc device=@DEFAULT_MONITOR@ {PULSE_TIMING}"), input, "audio del sistema")
     }
 
     fn start(source: &str, input: Arc<AudioInput>, what: &str) -> Result<Self> {
         gst::init().context("GStreamer no arranca")?;
         let description = format!(
-            "{source} buffer-time=40000 latency-time=10000 ! audioconvert ! audioresample !              audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2 !              appsink name=sink sync=false max-buffers=50"
+            "{source} ! audioconvert ! audioresample !              audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2 !              appsink name=sink sync=false max-buffers=50"
         );
         let pipeline = gst::parse::launch(&description)
             .with_context(|| format!("no se pudo montar la captura de {what}"))?

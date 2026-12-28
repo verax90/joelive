@@ -260,7 +260,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     // Señal de audio de prueba: tono de 440 Hz.
     let mic = engine.mixer().mic.clone();
-    let tone = !config.audio.mic_enabled && arg_value(args, "--video").is_none();
+    let tone = !config.audio.mic_enabled && arg_value(args, "--video").is_none() && !flag(args, "--no-tone");
     std::thread::spawn(move || {
         if !tone {
             return;
@@ -395,12 +395,13 @@ pub fn run(args: &[String]) -> i32 {
         let s = engine.stats();
         let levels = engine.levels();
         println!(
-            "t={}s audio: mic={:.3}{} sistema={:.3}{}",
+            "t={}s audio: mic={:.3}{} sistema={:.3}{} mezcla={:.3}",
             i + 1,
             levels.mic.0.max(levels.mic.1),
             if levels.mic_live { "" } else { " (sin señal)" },
             levels.system.0.max(levels.system.1),
             if levels.system_live { "" } else { " (sin señal)" },
+            levels.master.0.max(levels.master.1),
         );
         println!(
             "t={}s fps={:.1} codificados={} retrasados={} kbps={} cpu={:.1}% mem={:.0}MB grab={}KB destinos={:?}",

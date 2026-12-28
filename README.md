@@ -26,7 +26,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - **Effects for any picture source**: chroma key, blurred or removed camera background, brightness, contrast, saturation, temperature, sharpness, vignette, mirror, round shapes with border (plain or with a turning light) and shadow, and looks such as cinema, warm, cool, VHS, pixel or glitch.
 - **Music visualizer** that follows what's playing on the stream.
 - **Replays** of the last 5 to 30 seconds, at normal speed or in slow motion, and optionally saved as a clip.
-- **Web pages as a source**: alerts, widgets and overlays from StreamElements or any URL or local HTML file, with a transparent background and your own CSS. The page is drawn by WebKitGTK in a separate process; its sound comes out of the speakers, so turn on "System audio" to have it in the stream.
+- **Web pages as a source**: alerts, widgets and overlays from StreamElements or any URL or local HTML file, with a transparent background and your own CSS. The page is drawn by WebKitGTK in a separate process; its sound goes straight into the stream mix, through an audio output of its own, and not to your speakers.
 - **Recording** to MP4, with or without streaming, in its own quality (or the same as the stream).
 - **Dynamic bitrate**: lowers the video bitrate when the connection struggles and raises it back afterwards.
 - **Import from OBS**: scenes, sources and settings (`joelive --import-obs --dry-run` shows what it would do).

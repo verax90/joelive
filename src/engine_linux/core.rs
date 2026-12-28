@@ -723,7 +723,7 @@ impl Engine {
         browsers.retain(|id, page| wanted.get(id).is_some_and(|b| **b == page.source));
         for (id, source) in wanted {
             if !browsers.contains_key(&id)
-                && let Some(page) = BrowserPage::start(source)
+                && let Some(page) = BrowserPage::start(source, Some(&self.inner.mixer))
             {
                 browsers.insert(id, page);
             }
