@@ -438,6 +438,7 @@ struct BrowserFields {
     url: Entity<InputState>,
     size: [Entity<InputState>; 2],
     css: Entity<InputState>,
+    volume: Entity<SliderState>,
 }
 
 /// Campos numéricos y de color de los efectos (el resto son interruptores).
@@ -722,6 +723,18 @@ impl SourceEditor {
         });
         let browser = match &source.kind {
             SourceKind::Browser(b) => {
+                let volume =
+                    cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(b.volume.min(100) as f32 / 100.));
+                subs.push(cx.subscribe_in(&volume, window, |this: &mut Self, state, _: &SliderEvent, _, cx| {
+                    let volume = (state.read(cx).value().start().clamp(0., 1.) * 100.).round() as u32;
+                    this.change(cx, |source| match &mut source.kind {
+                        SourceKind::Browser(b) if b.volume != volume => {
+                            b.volume = volume;
+                            true
+                        }
+                        _ => false,
+                    });
+                }));
                 let mut page_field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
                     let state = cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder));
                     subs.push(cx.subscribe_in(&state, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
@@ -732,6 +745,7 @@ impl SourceEditor {
                     state
                 };
                 Some(BrowserFields {
+                    volume,
                     url: page_field(b.url.clone(), tr("https://… o /ruta/al/overlay.html", "https://… or /path/to/overlay.html"), cx),
                     size: [page_field(b.width.to_string(), "1920", cx), page_field(b.height.to_string(), "1080", cx)],
                     css: page_field(b.css.clone(), tr("CSS personalizado", "Custom CSS"), cx),
@@ -1307,6 +1321,28 @@ impl SourceEditor {
             ),
             row("CSS", Input::new(&fields.css), app),
         ]
+        .into_iter()
+        // En macOS la página aún no suena en el directo.
+        .chain(cfg!(target_os = "linux").then(|| {
+            row(
+                tr("Sonido", "Sound"),
+                h_flex()
+                    .gap_4()
+                    .child(div().flex_1().child(percent_slider(&fields.volume, browser.volume.min(100) as f32 / 100.)))
+                    .child(
+                        flag("browser-mute", browser.muted, cx, |this, on, _, cx| {
+                            this.change(cx, |source| {
+                                let SourceKind::Browser(b) = &mut source.kind else { return false };
+                                b.muted = on;
+                                true
+                            })
+                        })
+                        .label(tr("Silenciar", "Mute")),
+                    ),
+                app,
+            )
+        }))
+        .collect()
     }
 
     fn effect_rows(&self, kind: &SourceKind, fx: &Effects, cx: &Context<Self>) -> Vec<Div> {

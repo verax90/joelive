@@ -44,7 +44,7 @@ pub struct BrowserPage {
     pub source: BrowserSource,
     shared: Arc<Shared>,
     /// La salida de audio de la página y su entrada en la mezcla.
-    _sound: Option<PageSound>,
+    sound: Option<PageSound>,
 }
 
 impl BrowserPage {
@@ -84,7 +84,22 @@ impl BrowserPage {
             log::error!("No se pudo crear el hilo de la página web: {e}");
             return None;
         }
-        Some(Self { source: source.clone(), shared, _sound: sound })
+        let page = Self { source: source.clone(), shared, sound };
+        page.apply_sound();
+        Some(page)
+    }
+
+    /// Cambia el volumen o el silencio sin recargar la página.
+    pub fn set_sound(&mut self, source: &BrowserSource) {
+        (self.source.volume, self.source.muted) = (source.volume, source.muted);
+        self.apply_sound();
+    }
+
+    fn apply_sound(&self) {
+        if let Some(sound) = &self.sound {
+            sound.input.set_volume(self.source.volume.min(100) as f32 / 100.0);
+            sound.input.set_muted(self.source.muted);
+        }
     }
 
     pub fn latest(&self) -> Option<Frame> {
@@ -120,7 +135,7 @@ impl Drop for BrowserPage {
 struct PageSound {
     child: Child,
     /// La mezcla solo guarda una referencia débil.
-    _input: Arc<AudioInput>,
+    input: Arc<AudioInput>,
 }
 
 impl PageSound {
@@ -171,7 +186,7 @@ impl PageSound {
             let _ = child.wait();
             return None;
         }
-        Some(Self { child, _input: input })
+        Some(Self { child, input })
     }
 }
 

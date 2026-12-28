@@ -2181,6 +2181,20 @@ impl Shell {
             })
             .detach();
         }
+        // `JOELIVE_EDIT_SOURCE=<nombre>`: arranca con las propiedades de esa fuente abiertas (para capturas).
+        if let Ok(name) = std::env::var("JOELIVE_EDIT_SOURCE") {
+            let main = main.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = main.update_in(cx, |m, window, cx| {
+                    let id = m.config.scenes.iter().flat_map(|s| &s.sources).find(|s| s.name == name).map(|s| s.id);
+                    if let Some(id) = id {
+                        dialogs::edit_source(m, id, window, cx);
+                    }
+                });
+            })
+            .detach();
+        }
 
         // Twitch y YouTube: retoman las sesiones guardadas y se prepara el panel de chat.
         let (chat, twitch, youtube) = {

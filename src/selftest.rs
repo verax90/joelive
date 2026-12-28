@@ -175,6 +175,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     if let Some(url) = arg_value(args, "--browser") {
         let mut browser = crate::config::BrowserSource { url, width: 1280, height: 720, ..Default::default() };
+        if let Some(volume) = arg_value(args, "--browser-volume").and_then(|v| v.parse().ok()) {
+            browser.volume = volume;
+        }
+        browser.muted = flag(args, "--browser-mute");
         if flag(args, "--browser-full") {
             (browser.width, browser.height) = (width, height);
         }

@@ -720,9 +720,13 @@ impl Engine {
             })
             .collect();
         let mut browsers = self.inner.browsers.lock();
-        browsers.retain(|id, page| wanted.get(id).is_some_and(|b| **b == page.source));
+        browsers.retain(|id, page| wanted.get(id).is_some_and(|b| b.same_page(&page.source)));
         for (id, source) in wanted {
-            if !browsers.contains_key(&id)
+            if let Some(page) = browsers.get_mut(&id) {
+                if page.source != *source {
+                    page.set_sound(source);
+                }
+            } else if !browsers.contains_key(&id)
                 && let Some(page) = BrowserPage::start(source, Some(&self.inner.mixer))
             {
                 browsers.insert(id, page);
@@ -990,7 +994,7 @@ impl Engine {
     /// «Recargar» de una fuente de navegador: vuelve a cargar su página.
     pub fn restart_capture(&self, kind: &SourceKind) {
         let SourceKind::Browser(source) = kind else { return };
-        for page in self.inner.browsers.lock().values().filter(|p| p.source == *source) {
+        for page in self.inner.browsers.lock().values().filter(|p| p.source.same_page(source)) {
             page.reload();
         }
     }

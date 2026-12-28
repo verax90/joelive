@@ -784,8 +784,12 @@ impl Importer<'_> {
                             fps: fps.clamp(1, 60) as u32,
                             adaptive_fps: false,
                             css: s["css"].as_str().map(str::to_string).unwrap_or_else(|| crate::config::BROWSER_DEFAULT_CSS.into()),
+                            ..Default::default()
                         };
-                        self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
+                        // En Linux el sonido de la página entra en la mezcla.
+                        if !cfg!(target_os = "linux") {
+                            self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
+                        }
                         let opacity = self.opacity(source);
                         visual(SourceKind::Browser(browser), Some(page), (1.0, 1.0), opacity)
                     }
@@ -1402,7 +1406,9 @@ mod tests {
         assert!((cx - 439.0).abs() <= 1.0 && (cy - 538.0).abs() <= 1.0, "centro ({cx}, {cy})");
 
         let notes = result.notes.join("\n");
-        for expected in ["Chat", "Limitador", "Escena vertical", "29.97", "fragmented_mov"] {
+        // «Chat» es una página web: en Linux su sonido entra en la mezcla y no hay nada que avisar.
+        let web = (!cfg!(target_os = "linux")).then_some("Chat");
+        for expected in web.into_iter().chain(["Limitador", "Escena vertical", "29.97", "fragmented_mov"]) {
             assert!(notes.contains(expected), "falta «{expected}» en las notas:\n{notes}");
         }
         std::fs::remove_dir_all(dir).ok();

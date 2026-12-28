@@ -1015,14 +1015,33 @@ pub struct BrowserSource {
     pub adaptive_fps: bool,
     /// CSS que se inyecta en la página (fondo transparente por defecto).
     pub css: String,
+    /// Volumen del sonido de la página en la mezcla, en tanto por ciento.
+    pub volume: u32,
+    pub muted: bool,
 }
 
 pub const BROWSER_DEFAULT_CSS: &str = "body { background-color: rgba(0, 0, 0, 0); margin: 0 auto; overflow: hidden; }";
 pub const BROWSER_FPS: [u32; 5] = [10, 15, 24, 30, 60];
 
+impl BrowserSource {
+    /// La misma página: solo cambia, si acaso, cómo suena (no hay que recargarla).
+    pub fn same_page(&self, other: &Self) -> bool {
+        Self { volume: other.volume, muted: other.muted, ..self.clone() } == *other
+    }
+}
+
 impl Default for BrowserSource {
     fn default() -> Self {
-        Self { url: String::new(), width: 1920, height: 1080, fps: 30, adaptive_fps: false, css: BROWSER_DEFAULT_CSS.into() }
+        Self {
+            url: String::new(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            adaptive_fps: false,
+            css: BROWSER_DEFAULT_CSS.into(),
+            volume: 100,
+            muted: false,
+        }
     }
 }
 
@@ -3044,6 +3063,16 @@ mod canvas_tests {
         assert!(config.check_updates, "se buscan versiones nuevas por defecto");
         assert_eq!(config.last_version, "0.4.0", "un perfil de antes viene de la 0.4.0 o de una anterior");
         assert_eq!(Config::default().last_version, env!("CARGO_PKG_VERSION"), "uno nuevo, de esta");
+    }
+
+    #[test]
+    fn browser_sound_changes_keep_the_same_page() {
+        let page = BrowserSource { url: "https://example.com".into(), ..BrowserSource::default() };
+        assert!(page.same_page(&BrowserSource { volume: 40, muted: true, ..page.clone() }));
+        assert!(!page.same_page(&BrowserSource { fps: 60, ..page.clone() }));
+        // Una configuración de antes del volumen suena al 100 %.
+        let old: BrowserSource = serde_json::from_str(r#"{"url":"https://example.com"}"#).unwrap();
+        assert_eq!((old.volume, old.muted), (100, false));
     }
 
     #[test]
