@@ -233,6 +233,8 @@ enum EditTarget {
 
 impl MainView {
     fn new(config: Config, engine: Engine, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "linux")]
+        engine.set_last_events(&config.last_events);
         let mic_slider =
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.mic_volume));
         let system_slider =
@@ -694,6 +696,24 @@ impl MainView {
         .detach();
     }
 
+    /// Apunta el último seguidor o suscriptor de Twitch (lo que venga con
+    /// nombre) y lo enseña en sus rótulos.
+    pub fn saw_last_events(&mut self, follower: Option<&str>, subscriber: Option<&str>, cx: &mut Context<Self>) {
+        let mut last = self.config.last_events.clone();
+        if let Some(name) = follower.filter(|name| !name.is_empty()) {
+            last.follower = name.to_string();
+        }
+        if let Some(name) = subscriber.filter(|name| !name.is_empty()) {
+            last.subscriber = name.to_string();
+        }
+        if last != self.config.last_events {
+            self.config.last_events = last;
+            #[cfg(target_os = "linux")]
+            self.engine.set_last_events(&self.config.last_events);
+            self.settings_changed(cx);
+        }
+    }
+
     /// Tras cambiar el aspecto del chat en `config.ui`.
     pub fn chat_look_changed(&mut self, cx: &mut Context<Self>) {
         self.chat.update(cx, |c, cx| c.set_look(&self.config.ui, cx));
@@ -732,6 +752,8 @@ impl MainView {
         self.note_scene_switch();
         self.countdowns_on_shown();
         self.history.record(&self.config.scenes, self.config.active_scene, true);
+        #[cfg(target_os = "linux")]
+        self.engine.set_last_events(&self.config.last_events);
         self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
         self.refresh_chat_feed(cx);
@@ -758,6 +780,8 @@ impl MainView {
             return;
         }
         self.history.patch(|source| source.sync_display(&displays));
+        #[cfg(target_os = "linux")]
+        self.engine.set_last_events(&self.config.last_events);
         self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
         self.dirty = true;
@@ -4131,6 +4155,9 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
         SourceKind::LowerThird(_) => lucide("id-card"),
         SourceKind::NowPlaying(_) => lucide("music"),
+        SourceKind::Weather(_) => lucide("cloud-sun"),
+        SourceKind::LastFollower(_) => lucide("user-plus"),
+        SourceKind::LastSubscriber(_) => Icon::new(IconName::Star),
         SourceKind::Visualizer(_) => lucide("audio-lines"),
         SourceKind::Replay(_) => lucide("rewind"),
     }
@@ -4222,10 +4249,15 @@ impl Dock {
                         menu.item(item(tr("Visualizador de música", "Music visualizer"), lucide("audio-lines"), dialogs::NewSource::Visualizer))
                             .item(item(tr("Ahora suena", "Now playing"), lucide("music"), dialogs::NewSource::NowPlaying))
                             .item(item(tr("Repetición", "Replay"), lucide("rewind"), dialogs::NewSource::Replay))
+                            .item(item(tr("El tiempo", "Weather"), lucide("cloud-sun"), dialogs::NewSource::Weather))
                     })
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))
+                    .when(cfg!(target_os = "linux"), |menu| {
+                        menu.item(item(tr("Último seguidor", "Latest follower"), lucide("user-plus"), dialogs::NewSource::LastFollower))
+                            .item(item(tr("Último suscriptor", "Latest subscriber"), Icon::new(IconName::Star), dialogs::NewSource::LastSubscriber))
+                    })
                     .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
         );

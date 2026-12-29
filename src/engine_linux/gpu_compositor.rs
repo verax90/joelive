@@ -841,6 +841,35 @@ impl GpuCompositor {
                 self.lower_third_quads((source.id, canvas), &third, &layout, visible, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
                 continue;
             }
+            // Los demás rótulos con datos: el tiempo y los últimos de Twitch.
+            let labelled = match &source.kind {
+                SourceKind::Weather(look) => {
+                    let place = look.title.trim();
+                    let report = frames.weather.get(place).cloned();
+                    Some((look, report, super::weather::sample(place)))
+                }
+                SourceKind::LastFollower(look) | SourceKind::LastSubscriber(look) => {
+                    use crate::i18n::tr;
+                    let follower = matches!(source.kind, SourceKind::LastFollower(_));
+                    let name = if follower { &frames.last_events.follower } else { &frames.last_events.subscriber };
+                    let label = if follower { tr("Último seguidor", "Latest follower") } else { tr("Último suscriptor", "Latest subscriber") };
+                    let lines = |name: &str| crate::config::Track { title: name.to_string(), artist: label.to_string() };
+                    Some((look, (!name.is_empty()).then(|| lines(name)), lines(tr("Nombre", "Name"))))
+                }
+                _ => None,
+            };
+            if let Some((look, known, sample)) = labelled {
+                // Sin datos y sin directo ni grabación, uno de ejemplo para colocarlo.
+                let lines = known.or_else(|| (!frames.live).then_some(sample));
+                if let Some(lines) = &lines {
+                    self.songs.insert(source.id, lines.clone());
+                }
+                let Some(last) = self.songs.get(&source.id) else { continue };
+                let third = look.with_lines(last);
+                let visible = layout.visible && lines.is_some();
+                self.lower_third_quads((source.id, canvas), &third, &layout, visible, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
+                continue;
+            }
             if !layout.visible {
                 continue;
             }

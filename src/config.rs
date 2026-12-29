@@ -909,6 +909,13 @@ pub enum SourceKind {
     /// «Ahora suena»: la canción del reproductor del escritorio, con el aspecto
     /// de un rótulo (su título y subtítulo no se usan).
     NowPlaying(LowerThird),
+    /// «El tiempo»: temperatura y cielo del lugar escrito en el título, con el
+    /// aspecto de un rótulo.
+    Weather(LowerThird),
+    /// «Último seguidor» y «Último suscriptor» de Twitch, con el aspecto de un
+    /// rótulo (su título y subtítulo no se usan).
+    LastFollower(LowerThird),
+    LastSubscriber(LowerThird),
     /// «Visualizador»: barras que se mueven con lo que suena en el directo.
     Visualizer(Visualizer),
     /// «Repetición»: los últimos segundos del directo, cuando se piden.
@@ -978,7 +985,16 @@ impl Default for Visualizer {
     }
 }
 
-/// Lo que suena en el reproductor del escritorio.
+/// Los últimos de Twitch, para sus rótulos. Se recuerdan entre sesiones.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastEvents {
+    pub follower: String,
+    pub subscriber: String,
+}
+
+/// Lo que suena en el reproductor del escritorio. También las dos líneas de
+/// los demás rótulos con datos (el tiempo, el último seguidor…).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Track {
     pub title: String,
@@ -989,6 +1005,16 @@ impl LowerThird {
     /// El aspecto de «Ahora suena» recién añadida: algo más pequeña que un rótulo.
     pub fn now_playing() -> Self {
         Self { title: String::new(), subtitle: String::new(), size: 36.0, ..Self::default() }
+    }
+
+    /// El aspecto de «El tiempo» recién añadido, sin lugar todavía.
+    pub fn weather() -> Self {
+        Self::now_playing()
+    }
+
+    /// Un rótulo con esas dos líneas tal cual, con este aspecto.
+    pub fn with_lines(&self, lines: &Track) -> Self {
+        Self { title: lines.title.clone(), subtitle: lines.artist.clone(), ..self.clone() }
     }
 
     /// El rótulo de una canción, con este aspecto.
@@ -1564,6 +1590,9 @@ impl SourceKind {
                 | SourceKind::TwitchAlerts(_)
                 | SourceKind::LowerThird(_)
                 | SourceKind::NowPlaying(_)
+                | SourceKind::Weather(_)
+                | SourceKind::LastFollower(_)
+                | SourceKind::LastSubscriber(_)
                 | SourceKind::Visualizer(_)
                 | SourceKind::Replay(_)
         )
@@ -1604,6 +1633,9 @@ impl SourceKind {
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
             SourceKind::LowerThird(_) => tr("Rótulo", "Lower third"),
             SourceKind::NowPlaying(_) => tr("Ahora suena", "Now playing"),
+            SourceKind::Weather(_) => tr("El tiempo", "Weather"),
+            SourceKind::LastFollower(_) => tr("Último seguidor", "Latest follower"),
+            SourceKind::LastSubscriber(_) => tr("Último suscriptor", "Latest subscriber"),
             SourceKind::Visualizer(_) => tr("Visualizador", "Visualizer"),
             SourceKind::Replay(_) => tr("Repetición", "Replay"),
         }
@@ -1900,7 +1932,11 @@ impl Source {
             SourceKind::ChatFeed(_) => chat_feed_rect(cw, ch),
             SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
             // Abajo a la izquierda; la tarjeta se pega a su esquina inferior izquierda.
-            SourceKind::LowerThird(_) | SourceKind::NowPlaying(_) => {
+            SourceKind::LowerThird(_)
+            | SourceKind::NowPlaying(_)
+            | SourceKind::Weather(_)
+            | SourceKind::LastFollower(_)
+            | SourceKind::LastSubscriber(_) => {
                 let k = ch / 1080.0;
                 let (w, h) = ((cw * 0.5).round(), (200.0 * k).round());
                 ((64.0 * k).round(), (ch - h - 72.0 * k).round(), w, h)
@@ -2042,6 +2078,8 @@ pub struct Config {
     pub mouse_buttons: Vec<MouseBinding>,
     /// Botonera: sonidos que se lanzan durante el directo.
     pub soundboard: Vec<Sound>,
+    /// El último seguidor y el último suscriptor de Twitch que se han visto.
+    pub last_events: LastEvents,
     /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
     /// del sistema (Ajustes → General). Activado por defecto.
     pub hide_notifications: bool,
@@ -2322,6 +2360,7 @@ impl Default for Config {
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
             soundboard: Vec::new(),
+            last_events: Default::default(),
             hide_notifications: true,
             check_updates: true,
             // Un perfil nuevo no tiene novedades que contar.
@@ -2523,7 +2562,11 @@ impl Config {
                         let durations = TwitchAlertStyle::DURATION_SECS;
                         style.duration_secs = style.duration_secs.clamp(*durations.start(), *durations.end());
                     }
-                    SourceKind::LowerThird(l) | SourceKind::NowPlaying(l) => {
+                    SourceKind::LowerThird(l)
+                    | SourceKind::NowPlaying(l)
+                    | SourceKind::Weather(l)
+                    | SourceKind::LastFollower(l)
+                    | SourceKind::LastSubscriber(l) => {
                         let default = LowerThird::default();
                         l.size = finite_clamp(l.size, default.size, 8.0, 400.0);
                         l.bg_opacity = finite_clamp(l.bg_opacity, default.bg_opacity, 0.0, 1.0);

@@ -39,6 +39,9 @@ pub enum NewSource {
     Countdown,
     LowerThird,
     NowPlaying,
+    Weather,
+    LastFollower,
+    LastSubscriber,
     Visualizer,
     Replay,
     ChatFeed,
@@ -81,6 +84,20 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::NowPlaying => {
             let kind = SourceKind::NowPlaying(crate::config::LowerThird::now_playing());
             let id = m.add_source(tr("Ahora suena", "Now playing").into(), kind, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Weather => {
+            let id = m.add_source(tr("El tiempo", "Weather").into(), SourceKind::Weather(crate::config::LowerThird::weather()), cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::LastFollower => {
+            let kind = SourceKind::LastFollower(crate::config::LowerThird::now_playing());
+            let id = m.add_source(tr("Último seguidor", "Latest follower").into(), kind, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::LastSubscriber => {
+            let kind = SourceKind::LastSubscriber(crate::config::LowerThird::now_playing());
+            let id = m.add_source(tr("Último suscriptor", "Latest subscriber").into(), kind, cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Replay => {
@@ -668,7 +685,12 @@ impl SourceEditor {
                 font_size = Some(field(format!("{:.0}", l.size), tr("Tamaño", "Size"), cx));
                 color = Some(field(format!("#{:06X}", l.accent_rgb), "#RRGGBB", cx));
             }
-            SourceKind::NowPlaying(l) => {
+            SourceKind::Weather(l) => {
+                text = Some(field(l.title.clone(), tr("Ciudad o pueblo", "City or town"), cx));
+                font_size = Some(field(format!("{:.0}", l.size), tr("Tamaño", "Size"), cx));
+                color = Some(field(format!("#{:06X}", l.accent_rgb), "#RRGGBB", cx));
+            }
+            SourceKind::NowPlaying(l) | SourceKind::LastFollower(l) | SourceKind::LastSubscriber(l) => {
                 font_size = Some(field(format!("{:.0}", l.size), tr("Tamaño", "Size"), cx));
                 color = Some(field(format!("#{:06X}", l.accent_rgb), "#RRGGBB", cx));
             }
@@ -913,7 +935,11 @@ impl SourceEditor {
                                 *rgb = c;
                             }
                         }
-                        SourceKind::LowerThird(l) | SourceKind::NowPlaying(l) => {
+                        SourceKind::LowerThird(l)
+                        | SourceKind::NowPlaying(l)
+                        | SourceKind::Weather(l)
+                        | SourceKind::LastFollower(l)
+                        | SourceKind::LastSubscriber(l) => {
                             if let Some(text) = text {
                                 l.title = text;
                             }
@@ -2340,6 +2366,24 @@ impl Render for SourceEditor {
                     app,
                 )
             }))
+            .children(
+                match kind {
+                    Some(SourceKind::Weather(_)) => Some(tr(
+                        "Escribe tu ciudad o pueblo. La temperatura y el cielo vienen de Open-Meteo, sin cuenta, y se renuevan cada 10 minutos.",
+                        "Type your city or town. Temperature and sky come from Open-Meteo, no account needed, and refresh every 10 minutes.",
+                    )),
+                    Some(SourceKind::LastFollower(_)) => Some(tr(
+                        "Enseña el último seguidor de tu canal de Twitch conectado. Sin ninguno todavía, se ve un nombre de ejemplo hasta que emites.",
+                        "Shows the latest follower of your connected Twitch channel. With none yet, a sample name shows until you go live.",
+                    )),
+                    Some(SourceKind::LastSubscriber(_)) => Some(tr(
+                        "Enseña la última suscripción que llega con Joelive abierto y la recuerda. Sin ninguna todavía, se ve un nombre de ejemplo hasta que emites.",
+                        "Shows the latest subscription that arrives while Joelive is open, and remembers it. With none yet, a sample name shows until you go live.",
+                    )),
+                    _ => None,
+                }
+                .map(|text| row("", hint(text, app), app)),
+            )
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
@@ -2350,7 +2394,11 @@ impl Render for SourceEditor {
                 el.child(row(tr("Barras", "Bars"), div().w(px(110.)).child(Input::new(bars).suffix(hint(range, app))), app))
             })
             .when_some(self.text.as_ref(), |el, text| {
-                let label = if self.subtitle.is_some() { tr("Título", "Title") } else { tr("Texto", "Text") };
+                let label = match kind {
+                    Some(SourceKind::Weather(_)) => tr("Lugar", "Place"),
+                    _ if self.subtitle.is_some() => tr("Título", "Title"),
+                    _ => tr("Texto", "Text"),
+                };
                 el.child(row(label, Input::new(text), app))
             })
             .when_some(self.subtitle.as_ref(), |el, text| el.child(row(tr("Subtítulo", "Subtitle"), Input::new(text), app)))

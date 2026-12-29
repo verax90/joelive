@@ -18,6 +18,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - **Sources**: screen or window, cameras, video files, images, text, countdowns, lower thirds, chat and Twitch alerts (followers, bits, raids, subscriptions and gifts, with a sound and your own picture, GIF or video).
 - **Camera background removal** without a green screen, on your own computer.
 - **Scenes** with cut, fade, fade to black or move transitions.
+- **Weather, latest follower and latest subscriber** as on-screen labels. The weather comes from Open-Meteo, with no account.
 - **Chat reader**: reads the chat aloud with a natural voice (Piper, downloaded once, works offline) that goes into the stream, in Spanish, Catalan or English. Falls back to the desktop voice.
 - **Soundboard** with shortcuts that also work from other apps on GNOME. Eight sounds come built in.
 - **Voice**: a low-cut filter and a compressor on the mic, and a leveler that keeps your voice at the same volume whether you speak softly, loudly, close or far. It holds still in silence, so room noise is not raised.

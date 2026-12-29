@@ -360,6 +360,10 @@ pub struct Frames {
     pub live: bool,
     /// La canción del reproductor, si alguna fuente «Ahora suena» lo pide.
     pub now_playing: Option<crate::config::Track>,
+    /// El tiempo de cada lugar que pide alguna fuente «El tiempo».
+    pub weather: HashMap<String, crate::config::Track>,
+    /// El último seguidor y el último suscriptor de Twitch.
+    pub last_events: crate::config::LastEvents,
     /// Lo que suena, si alguna fuente «Visualizador» lo pide.
     pub spectrum: Option<super::spectrum::Levels>,
     /// La repetición en marcha y su opacidad, para las fuentes «Repetición».
@@ -499,6 +503,7 @@ struct Inner {
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
     chat: Mutex<ChatState>,
     alert: Mutex<Spotlight<crate::config::TwitchAlert>>,
+    last_events: Mutex<crate::config::LastEvents>,
     /// Lo que acompaña a la alerta a la vista (su clave y su imagen o vídeo, si lleva).
     alert_media: Mutex<Option<(u64, Option<super::alert_media::AlertMedia>)>>,
     /// Dónde ha quedado el mensaje actual en cada lienzo (para la X de la interfaz).
@@ -565,6 +570,7 @@ impl Engine {
             chat_messages: Mutex::default(),
             chat: Mutex::default(),
             alert: Mutex::default(),
+            last_events: Mutex::default(),
             alert_media: Mutex::default(),
             replay: Mutex::default(),
             replay_opening: AtomicBool::new(false),
@@ -673,6 +679,11 @@ impl Engine {
     /// Para todos los sonidos de la botonera.
     pub fn stop_sounds(&self) {
         self.inner.sounds.stop_all();
+    }
+
+    /// El último seguidor y el último suscriptor, para sus rótulos.
+    pub fn set_last_events(&self, last: &crate::config::LastEvents) {
+        *self.inner.last_events.lock() = last.clone();
     }
 
     /// Muestra (o quita) una alerta en las fuentes «Alertas de Twitch».
@@ -1316,6 +1327,7 @@ impl Engine {
             let mut last_tick = None;
             let mut spectrum: Option<(Spectrum, Instant)> = None;
             let mut player: Option<super::now_playing::Watch> = None;
+            let mut weather: HashMap<String, super::weather::Watch> = HashMap::new();
             let mut samples = Vec::new();
             let mut window = Instant::now();
             loop {
@@ -1368,6 +1380,22 @@ impl Engine {
                     player = None;
                 }
                 let song = wants_song.then(|| player.get_or_insert_with(super::now_playing::Watch::start).latest()).flatten();
+                // Lo mismo con el tiempo: un vigía por lugar a la vista.
+                let places: Vec<&str> = scene
+                    .sources
+                    .iter()
+                    .filter(|s| shown(s, vertical.is_some()))
+                    .filter_map(|s| match &s.kind {
+                        SourceKind::Weather(look) => Some(look.title.trim()).filter(|place| !place.is_empty()),
+                        _ => None,
+                    })
+                    .collect();
+                weather.retain(|place, _| places.contains(&place.as_str()));
+                for place in places {
+                    if !weather.contains_key(place) {
+                        weather.insert(place.to_string(), super::weather::Watch::start(place));
+                    }
+                }
                 let replay = {
                     let mut current = inner.replay.lock();
                     if current.as_ref().is_some_and(Replay::ended) {
@@ -1406,6 +1434,8 @@ impl Engine {
                     messages: inner.chat_messages.lock().clone(),
                     live: session.is_some(),
                     now_playing: song,
+                    weather: weather.iter().filter_map(|(place, watch)| Some((place.clone(), watch.latest()?))).collect(),
+                    last_events: inner.last_events.lock().clone(),
                 };
                 // La imagen o el vídeo de la alerta dura lo que ella a la vista.
                 {

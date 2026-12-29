@@ -247,7 +247,11 @@ impl Twitch {
                     }
                     let wanted = this.main.upgrade().is_some_and(|m| {
                         let scenes = &m.read(cx).config.scenes;
-                        scenes.iter().flat_map(|s| &s.sources).any(|s| matches!(&s.kind, SourceKind::TwitchAlerts(a) if a.follows))
+                        scenes.iter().flat_map(|s| &s.sources).any(|s| match &s.kind {
+                            SourceKind::TwitchAlerts(a) => a.follows,
+                            SourceKind::LastFollower(_) => true,
+                            _ => false,
+                        })
                     });
                     Some(this.client.clone().zip(this.user.clone()).filter(|_| wanted))
                 });
@@ -256,6 +260,17 @@ impl Twitch {
                     Some((client, user)) => match blocking(move || client.followers(&user.id)).await {
                         Ok(latest) => {
                             let newest = latest.first().map(|f| f.followed_at.clone());
+                            // El rótulo «Último seguidor» lo sabe desde la primera respuesta.
+                            if let Some(last) = latest.first().map(|f| f.user_name.clone()) {
+                                let noted = this.update(cx, |this, cx| {
+                                    if let Some(main) = this.main.upgrade() {
+                                        main.update(cx, |m, cx| m.saw_last_events(Some(&last), None, cx));
+                                    }
+                                });
+                                if noted.is_err() {
+                                    break;
+                                }
+                            }
                             let new = since.as_deref().map(|since| new_followers(&latest, since)).unwrap_or_default();
                             // Sin seguidores aún, cualquiera que llegue es nuevo.
                             since = newest.or(since).or(Some(String::new()));
@@ -532,6 +547,7 @@ impl Twitch {
     fn on_chat_batch(&mut self, events: impl IntoIterator<Item = ChatEvent>, cx: &mut Context<Self>) {
         let mut lines = Vec::new();
         let mut alerts = Vec::new();
+        let mut last_subscriber = None;
         let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
             if !lines.is_empty() {
                 let batch = std::mem::take(lines);
@@ -554,6 +570,9 @@ impl Twitch {
                     let bits = message.bits;
                     let message = to_message(message);
                     if let Some(event) = alert {
+                        if matches!(event, TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription) {
+                            last_subscriber = Some(message.name.clone());
+                        }
                         alerts.push((event, message.clone()));
                     } else if bits > 0 {
                         alerts.push((TwitchAlertEvent::Cheer, cheer_alert(&message, bits)));
@@ -587,6 +606,10 @@ impl Twitch {
             }
         }
         flush(&self.chat, &mut lines, cx);
+        if let (Some(name), Some(main)) = (last_subscriber, self.main.upgrade()) {
+            // Fuera de este turno: quien avisa puede ser la propia ventana.
+            cx.defer(move |cx| main.update(cx, |m, cx| m.saw_last_events(None, Some(&name), cx)));
+        }
         if !alerts.is_empty() {
             self.chat.update(cx, |c, cx| c.queue_twitch_alerts(alerts, cx));
         }

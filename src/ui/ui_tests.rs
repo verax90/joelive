@@ -542,6 +542,31 @@ mod countdown {
     }
 
     #[gpui_kit::test]
+    fn remembers_the_latest_follower_and_subscriber(cx: &mut TestAppContext) {
+        let (_, main) = open(cx);
+        main.update(cx, |m, cx| {
+            m.saw_last_events(Some("ana"), None, cx);
+            m.saw_last_events(None, Some("pepe"), cx);
+            // Sin nombre no se pierde el que había.
+            m.saw_last_events(Some(""), None, cx);
+            assert_eq!(m.config.last_events, crate::config::LastEvents { follower: "ana".into(), subscriber: "pepe".into() });
+            // Los rótulos nuevos se guardan y se leen como cualquier fuente.
+            for kind in [
+                crate::config::SourceKind::Weather(crate::config::LowerThird { title: "Gelida".into(), ..crate::config::LowerThird::weather() }),
+                crate::config::SourceKind::LastFollower(crate::config::LowerThird::now_playing()),
+                crate::config::SourceKind::LastSubscriber(crate::config::LowerThird::now_playing()),
+            ] {
+                m.add_source("rótulo".into(), kind, cx);
+            }
+            let saved = serde_json::to_string(&m.config).unwrap();
+            let read: crate::config::Config = serde_json::from_str(&saved).unwrap();
+            assert_eq!(read.last_events, m.config.last_events);
+            assert_eq!(read.active_scene().sources, m.config.active_scene().sources);
+            m.engine.shutdown();
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_finished_countdown_switches_to_its_next_scene(cx: &mut TestAppContext) {
         let (_, main) = open(cx);
         main.update(cx, |m, cx| {

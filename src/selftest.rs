@@ -222,6 +222,20 @@ pub fn run(args: &[String]) -> i32 {
         (source.x, source.y, source.w, source.h) = (40.0, height as f32 * 0.6, width as f32 * 0.7, height as f32 * 0.3);
         scene.sources.push(source);
     }
+    // `--weather LUGAR`: una fuente «El tiempo» de ese lugar (pregunta a Open-Meteo).
+    if let Some(place) = arg_value(args, "--weather") {
+        let kind = SourceKind::Weather(crate::config::LowerThird { title: place, ..crate::config::LowerThird::weather() });
+        let mut source = Source::new("El tiempo", kind, canvas);
+        (source.x, source.y, source.w, source.h) = (40.0, height as f32 * 0.1, width as f32 * 0.7, height as f32 * 0.3);
+        scene.sources.push(source);
+    }
+    // `--last-follower NOMBRE`: una fuente «Último seguidor» con ese nombre.
+    let last_follower = arg_value(args, "--last-follower");
+    if last_follower.is_some() {
+        let mut source = Source::new("Último seguidor", SourceKind::LastFollower(crate::config::LowerThird::now_playing()), canvas);
+        (source.x, source.y, source.w, source.h) = (40.0, height as f32 * 0.35, width as f32 * 0.7, height as f32 * 0.3);
+        scene.sources.push(source);
+    }
     // `--alert-media ARCHIVO`: una fuente de alertas con esa imagen o vídeo, y una alerta al segundo.
     let alert_media = arg_value(args, "--alert-media");
     if let Some(path) = &alert_media {
@@ -262,6 +276,9 @@ pub fn run(args: &[String]) -> i32 {
         if config.vertical.enabled && flag(args, "--preview-vertical") { crate::config::Canvas::Vertical } else { crate::config::Canvas::Main };
 
     let (engine, _preview_rx) = Engine::new(&config);
+    if let Some(follower) = last_follower {
+        engine.set_last_events(&crate::config::LastEvents { follower, subscriber: String::new() });
+    }
     engine.set_transition(config.transition);
     engine.set_preview_canvases(&[preview_canvas]);
     let size = config.canvas_size(preview_canvas);
