@@ -499,6 +499,7 @@ struct AlertFields {
     bg_rgb: Entity<InputState>,
     bg_opacity: Entity<SliderState>,
     duration: Entity<InputState>,
+    sound_path: Entity<InputState>,
 }
 
 impl AlertFields {
@@ -518,6 +519,7 @@ impl AlertFields {
             style.bg_rgb = v;
         }
         style.bg_opacity = self.bg_opacity.read(cx).value().start().clamp(0., 1.);
+        style.sound_path = self.sound_path.read(cx).value().trim().to_string();
     }
 }
 
@@ -702,6 +704,11 @@ impl SourceEditor {
                     bg_rgb: field(format!("#{:06X}", style.bg_rgb), "#RRGGBB", cx),
                     bg_opacity,
                     duration: field(style.duration_secs.to_string(), "8", cx),
+                    sound_path: field(
+                        style.sound_path.clone(),
+                        tr("El de Joelive, o /ruta/a/un/sonido.mp3", "Joelive's own, or /path/to/a/sound.mp3"),
+                        cx,
+                    ),
                 });
             }
             _ => {}
@@ -1089,6 +1096,7 @@ impl SourceEditor {
             },
         ));
         vec![
+            #[cfg(not(target_os = "linux"))]
             row(
                 tr("Dónde", "Where"),
                 v_flex()
@@ -1105,11 +1113,30 @@ impl SourceEditor {
             ),
             row(
                 tr("Avisar de", "Alert on"),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .child(event("alert-follows", tr("Seguidores", "Followers"), style.follows, |s, on| s.follows = on))
+                            .child(event("alert-cheers", "Bits", style.cheers, |s, on| s.cheers = on))
+                            .child(event("alert-raids", "Raids", style.raids, |s, on| s.raids = on)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .child(event("alert-subs", tr("Suscripciones", "Subscriptions"), style.subscriptions, |s, on| s.subscriptions = on))
+                            .child(event("alert-resubs", tr("Renovaciones", "Resubscriptions"), style.resubscriptions, |s, on| s.resubscriptions = on))
+                            .child(event("alert-gifts", tr("Regalos", "Gifts"), style.gifts, |s, on| s.gifts = on)),
+                    ),
+                app,
+            ),
+            row(
+                tr("Sonido", "Sound"),
                 h_flex()
-                    .gap_4()
-                    .child(event("alert-subs", tr("Suscripciones", "Subscriptions"), style.subscriptions, |s, on| s.subscriptions = on))
-                    .child(event("alert-resubs", tr("Renovaciones", "Resubscriptions"), style.resubscriptions, |s, on| s.resubscriptions = on))
-                    .child(event("alert-gifts", tr("Regalos", "Gifts"), style.gifts, |s, on| s.gifts = on)),
+                    .gap_3()
+                    .child(event("alert-sound", tr("Suena", "Plays"), style.sound, |s, on| s.sound = on))
+                    .child(div().flex_1().child(Input::new(&f.sound_path))),
                 app,
             ),
             row(
@@ -1132,7 +1159,17 @@ impl SourceEditor {
             row(tr("Duración", "Duration"), div().w(px(110.)).child(Input::new(&f.duration).suffix(hint("s", app))), app),
             row(
                 tr("Prueba", "Test"),
-                h_flex().gap_3().child(test).child(hint(tr("Se ve en el preview; no se emite.", "Shown in the preview; not streamed."), app)),
+                h_flex().gap_3().child(test).child(hint(
+                    if cfg!(target_os = "linux") {
+                        tr(
+                            "Cada prueba enseña un tipo. Si estás en directo, se ve también allí (sin sonido).",
+                            "Each test shows one kind. If you are live, it shows there too (without sound).",
+                        )
+                    } else {
+                        tr("Se ve en el preview; no se emite.", "Shown in the preview; not streamed.")
+                    },
+                    app,
+                )),
                 app,
             ),
         ]

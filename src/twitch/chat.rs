@@ -65,6 +65,8 @@ pub struct ChatMessage {
     pub emotes: Vec<(Range<usize>, String)>,
     /// Suscripción, raid, anuncio… (el texto puede estar vacío).
     pub notice: Option<(NoticeKind, String)>,
+    /// Bits que acompañan al mensaje (0 si no manda).
+    pub bits: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -508,6 +510,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 action,
                 badges: badges(msg.tag("badges")),
                 notice: None,
+                bits: msg.tag("bits").and_then(|b| b.parse().ok()).unwrap_or(0),
             }))
         }
         // Suscripciones, regalos, raids, anuncios…
@@ -523,6 +526,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 action: false,
                 badges: badges(msg.tag("badges")),
                 notice: Some(notice(msg)),
+                bits: 0,
             }))
         }
         "NOTICE" => msg.trailing.clone().map(ChatEvent::Notice),
@@ -652,6 +656,17 @@ mod tests {
             expect(NoticeKind::Gift { bundled: true }, "Regala una suscripción a Ana", "")
         );
         assert_eq!(event("msg-id=otro;system-msg=Algo\\snuevo", ""), expect(NoticeKind::Other, "Algo nuevo", ""));
+    }
+
+    #[test]
+    fn bits_come_with_the_message() {
+        let bits = |tags: &str| {
+            let line = format!("@display-name=Fan;{tags} :fan!fan@fan.tmi.twitch.tv PRIVMSG #midudev :Cheer100 toma");
+            let Some(ChatEvent::Message(m)) = to_event(&parse(&line).unwrap(), "midudev") else { panic!("{line}") };
+            m.bits
+        };
+        assert_eq!(bits("bits=100"), 100);
+        assert_eq!(bits("color=#FF0000"), 0);
     }
 
     #[test]

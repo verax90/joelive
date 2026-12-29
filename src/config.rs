@@ -1422,6 +1422,12 @@ pub enum TwitchAlertEvent {
     Resubscription,
     /// Regala una o varias suscripciones.
     Gift,
+    /// Empieza a seguir el canal.
+    Follow,
+    /// Manda bits con un mensaje.
+    Cheer,
+    /// Llega con sus espectadores desde otro canal.
+    Raid,
 }
 
 /// Fuente «Alertas de Twitch»: las suscripciones y los regalos, sólo en la
@@ -1442,6 +1448,15 @@ pub struct TwitchAlertStyle {
     pub subscriptions: bool,
     pub resubscriptions: bool,
     pub gifts: bool,
+    pub follows: bool,
+    pub cheers: bool,
+    pub raids: bool,
+    /// Suena al salir (por los altavoces y en el directo).
+    pub sound: bool,
+    /// Archivo de sonido; vacío, el de Joelive.
+    pub sound_path: String,
+    /// En tanto por ciento.
+    pub sound_volume: u32,
 }
 
 impl Default for TwitchAlertStyle {
@@ -1457,6 +1472,12 @@ impl Default for TwitchAlertStyle {
             subscriptions: true,
             resubscriptions: true,
             gifts: true,
+            follows: true,
+            cheers: true,
+            raids: true,
+            sound: true,
+            sound_path: String::new(),
+            sound_volume: 80,
         }
     }
 }
@@ -1469,6 +1490,9 @@ impl TwitchAlertStyle {
             TwitchAlertEvent::Subscription => self.subscriptions,
             TwitchAlertEvent::Resubscription => self.resubscriptions,
             TwitchAlertEvent::Gift => self.gifts,
+            TwitchAlertEvent::Follow => self.follows,
+            TwitchAlertEvent::Cheer => self.cheers,
+            TwitchAlertEvent::Raid => self.raids,
         }
     }
 }

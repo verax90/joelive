@@ -5,7 +5,7 @@ use super::accounts::{self, on_click};
 use super::chat::{self as combined, Badge, BadgeKey, Chat, Line};
 use super::main_view::MainView;
 use super::{AppIcon, lucide, palette};
-use crate::config::{Destination, Platform, TwitchAccount, TwitchAlertEvent};
+use crate::config::{Destination, Platform, SourceKind, TwitchAccount, TwitchAlertEvent};
 use crate::i18n::tr;
 use crate::twitch::chat::{ChatEvent, ChatMessage, ChatStatus, NoticeKind};
 use crate::twitch::commands::{self, Command};
@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 const VALIDATE_EVERY: Duration = Duration::from_secs(3600);
 /// Cada cuánto se leen los espectadores mientras se emite.
 const VIEWERS_EVERY: Duration = Duration::from_secs(20);
+/// Cada cuánto se miran los seguidores nuevos (para las alertas).
+const FOLLOWERS_EVERY: Duration = Duration::from_secs(15);
 
 /// Idiomas de emisión más habituales (códigos ISO 639-1 que acepta Twitch),
 /// con su nombre en el idioma de la interfaz.
@@ -192,6 +194,7 @@ impl Twitch {
             badges: badges.iter().map(|b| (b.to_string(), "1".to_string())).collect(),
             emotes: Vec::new(),
             notice: None,
+            bits: 0,
         };
         self.on_chat_event(ChatEvent::Message(message("midudev", "¡Hola a todos!", &["broadcaster"])), cx);
         self.on_chat_event(ChatEvent::Message(message("viewer", "hola midu, un texto bastante largo para que tenga que partirse en varias líneas dentro del panel", &["subscriber", "vip"])), cx);
@@ -233,6 +236,54 @@ impl Twitch {
         if !fresh {
             self.revalidate(true, cx);
         }
+        // Seguidores nuevos, para las alertas: Twitch no los anuncia en el chat.
+        cx.spawn(async move |this, cx| {
+            // Los que ya seguían al conectar no son noticia.
+            let mut since: Option<String> = None;
+            loop {
+                let request = this.update(cx, |this, cx| {
+                    if this.session != session || this.expired {
+                        return None;
+                    }
+                    let wanted = this.main.upgrade().is_some_and(|m| {
+                        let scenes = &m.read(cx).config.scenes;
+                        scenes.iter().flat_map(|s| &s.sources).any(|s| matches!(&s.kind, SourceKind::TwitchAlerts(a) if a.follows))
+                    });
+                    Some(this.client.clone().zip(this.user.clone()).filter(|_| wanted))
+                });
+                let Ok(Some(request)) = request else { break };
+                match request {
+                    Some((client, user)) => match blocking(move || client.followers(&user.id)).await {
+                        Ok(latest) => {
+                            let newest = latest.first().map(|f| f.followed_at.clone());
+                            let new = since.as_deref().map(|since| new_followers(&latest, since)).unwrap_or_default();
+                            // Sin seguidores aún, cualquiera que llegue es nuevo.
+                            since = newest.or(since).or(Some(String::new()));
+                            if !new.is_empty() {
+                                let alerts = new.iter().map(|f| (TwitchAlertEvent::Follow, follow_alert(f))).collect();
+                                let sent = this.update(cx, |this, cx| {
+                                    this.chat.update(cx, |c, cx| c.queue_twitch_alerts(alerts, cx));
+                                });
+                                if sent.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        // Sin el permiso (sesión de antes de pedirlo) no hay nada que hacer hasta reconectar.
+                        Err(e) => {
+                            log::warn!("Twitch: no se pudieron leer los seguidores: {e:#}");
+                            if this.update(cx, |this, cx| this.sync_tokens(cx)).is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    // Sin fuente de alertas no se pregunta; al añadirla, los de antes no cuentan.
+                    None => since = None,
+                }
+                cx.background_executor().timer(FOLLOWERS_EVERY).await;
+            }
+        })
+        .detach();
         // Espectadores: sólo se preguntan mientras Midulive emite.
         cx.spawn(async move |this, cx| {
             loop {
@@ -500,9 +551,12 @@ impl Twitch {
                         self.ensure_badge(badge, cx);
                     }
                     let alert = message.notice.as_ref().and_then(|(kind, _)| alert_event(*kind));
+                    let bits = message.bits;
                     let message = to_message(message);
                     if let Some(event) = alert {
                         alerts.push((event, message.clone()));
+                    } else if bits > 0 {
+                        alerts.push((TwitchAlertEvent::Cheer, cheer_alert(&message, bits)));
                     }
                     lines.push(Line::Message(message));
                 }
@@ -599,6 +653,7 @@ impl Twitch {
                 .filter_map(|range| Some((range.clone(), self.emotes.get(&text[range])?.clone())))
                 .collect(),
             notice: None,
+            bits: 0,
         };
         self.push(Line::Message(to_message(message)), cx);
         cx.notify();
@@ -825,12 +880,48 @@ async fn run_login(
     Ok((client, user, key))
 }
 
+/// El mensaje con bits, como alerta: lleva de título cuántos manda.
+fn cheer_alert(message: &combined::Message, bits: u32) -> combined::Message {
+    let text = if bits == 1 { tr("Manda 1 bit", "Cheers 1 bit").to_string() } else { trf!("Manda {bits} bits", "Cheers {bits} bits") };
+    combined::Message { label: Some(combined::Label { icon: AppIcon::Sparkles, text, color: 0xBF94FF }), ..message.clone() }
+}
+
+/// Un seguidor nuevo, como alerta.
+fn follow_alert(follower: &api::Follower) -> combined::Message {
+    combined::Message {
+        platform: Platform::Twitch,
+        id: String::new(),
+        author: follower.user_login.clone(),
+        name: follower.user_name.clone(),
+        color: None,
+        text: String::new(),
+        action: false,
+        badges: Vec::new(),
+        label: Some(combined::Label {
+            icon: AppIcon::Sparkles,
+            text: tr("Nuevo seguidor", "New follower").into(),
+            color: 0xBF94FF,
+        }),
+        super_chat: None,
+        emotes: Vec::new(),
+        avatar: None,
+    }
+}
+
+/// Los seguidores de `latest` posteriores a `since`, del más antiguo al más reciente.
+fn new_followers(latest: &[api::Follower], since: &str) -> Vec<api::Follower> {
+    let mut new: Vec<_> = latest.iter().filter(|f| f.followed_at.as_str() > since).cloned().collect();
+    new.reverse();
+    new
+}
+
 /// Qué alerta merece un aviso de Twitch, si alguna.
 fn alert_event(kind: NoticeKind) -> Option<TwitchAlertEvent> {
     match kind {
         NoticeKind::Subscription { renewal: false } => Some(TwitchAlertEvent::Subscription),
         NoticeKind::Subscription { renewal: true } => Some(TwitchAlertEvent::Resubscription),
         NoticeKind::Gift { bundled: false } => Some(TwitchAlertEvent::Gift),
+        NoticeKind::Raid => Some(TwitchAlertEvent::Raid),
         _ => None,
     }
 }
@@ -926,8 +1017,8 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 palette::warn(),
                 trf!("Conectado como {}", "Connected as {}", user.display_name),
                 tr(
-                    "Vuelve a conectar para conceder los permisos de los comandos del chat (/ban, /slow, /raid…).",
-                    "Reconnect to grant the permissions for chat commands (/ban, /slow, /raid…).",
+                    "Vuelve a conectar para conceder los permisos que faltan (comandos del chat, alertas de seguidores).",
+                    "Reconnect to grant the missing permissions (chat commands, follower alerts).",
                 ),
             )
         } else {
@@ -1015,3 +1106,33 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
     }
 }
 
+
+#[cfg(test)]
+mod alert_tests {
+    use super::{NoticeKind, TwitchAlertEvent, alert_event, api, cheer_alert, follow_alert, new_followers};
+
+    #[test]
+    fn only_followers_after_the_last_seen_alert_oldest_first() {
+        let follower = |name: &str, at: &str| api::Follower { user_login: name.into(), user_name: name.into(), followed_at: at.into() };
+        let latest = [
+            follower("eva", "2026-12-29T10:00:30Z"),
+            follower("ana", "2026-12-29T10:00:10Z"),
+            follower("leo", "2026-12-28T22:00:00Z"),
+        ];
+        let names = |since: &str| new_followers(&latest, since).into_iter().map(|f| f.user_login).collect::<Vec<_>>();
+        assert_eq!(names("2026-12-28T22:00:00Z"), ["ana", "eva"]);
+        assert_eq!(names("2026-12-29T10:00:30Z"), Vec::<String>::new());
+        // Canal sin seguidores al conectar: el primero ya avisa.
+        assert_eq!(names(""), ["leo", "ana", "eva"]);
+    }
+
+    #[test]
+    fn raids_and_bits_become_alerts() {
+        assert_eq!(alert_event(NoticeKind::Raid), Some(TwitchAlertEvent::Raid));
+        assert_eq!(alert_event(NoticeKind::Announcement), None);
+        let follow = follow_alert(&api::Follower { user_login: "ana".into(), user_name: "Ana".into(), followed_at: String::new() });
+        let cheer = cheer_alert(&follow, 250);
+        assert_eq!(cheer.label.map(|l| l.text).as_deref(), Some("Manda 250 bits"));
+        assert_eq!((follow.author.as_str(), follow.name.as_str()), ("ana", "Ana"));
+    }
+}

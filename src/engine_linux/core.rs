@@ -643,6 +643,15 @@ impl Engine {
         self.inner.sounds.play(path, volume, &self.inner.mixer, to_mix)
     }
 
+    /// El sonido de una alerta de Twitch (`path` vacío: el de Joelive).
+    /// `on_stream: false` es una prueba: sólo por los altavoces.
+    pub fn play_alert_sound(&self, path: &str, volume: f32, on_stream: bool) -> Result<()> {
+        let path = if path.trim().is_empty() { super::sounds::default_alert()? } else { path.trim().to_string() };
+        // Con el audio del sistema capturado, ya entra por ahí.
+        let to_mix = on_stream && self.inner.audio.lock().system.is_none();
+        self.inner.sounds.play(&path, volume, &self.inner.mixer, to_mix)
+    }
+
     /// Suena un aviso del chat, sólo para quien emite.
     pub fn play_alert(&self) {
         self.inner.sounds.play_alert(&self.inner.mixer);

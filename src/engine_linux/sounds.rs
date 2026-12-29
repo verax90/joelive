@@ -173,6 +173,22 @@ mod tests {
 
     /// Un WAV de 2 s a 44,1 kHz mono: se descodifica a 48 kHz estéreo.
     #[test]
+    fn the_default_alert_is_a_short_audible_wav() {
+        gst::init().unwrap();
+        let path = std::env::temp_dir().join(format!("joelive-chime-{}.wav", std::process::id()));
+        std::fs::write(&path, chime_wav()).unwrap();
+        let samples = decode(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).ok();
+        let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+        assert!((0.2..0.9).contains(&peak), "se oye sin saturar: {peak}");
+        let secs = samples.len() as f32 / 2.0 / RATE as f32;
+        assert!((1.0..1.6).contains(&secs), "dura {secs} s");
+        // Acaba apagada: sin chasquido final.
+        let tail = samples[samples.len() - 2000..].iter().fold(0f32, |peak, s| peak.max(s.abs()));
+        assert!(tail < 0.01, "cola {tail}");
+    }
+
+    #[test]
     fn decodes_to_48k_stereo() {
         gst::init().unwrap();
         let dir = std::env::temp_dir().join(format!("joelive-sound-{}", std::process::id()));
@@ -218,4 +234,58 @@ mod tests {
         assert!(decode("/no/existe.mp3").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// El sonido de alerta de Joelive: dos notas de campana. Se genera la primera
+/// vez en la caché del usuario (reproducir pide un archivo).
+pub fn default_alert() -> Result<String> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("joelive");
+    let path = cache.join("alerta-v1.wav");
+    if !path.exists() {
+        std::fs::create_dir_all(&cache)?;
+        std::fs::write(&path, chime_wav())?;
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// WAV estéreo de 16 bits con la campana: mi y si, cada nota con su armónico
+/// y apagándose sola.
+fn chime_wav() -> Vec<u8> {
+    const NOTES: [(f32, f32); 2] = [(659.26, 0.0), (987.77, 0.16)];
+    let frames = (RATE as f32 * 1.3) as usize;
+    let mut pcm = Vec::with_capacity(frames * 4);
+    for i in 0..frames {
+        let t = i as f32 / RATE as f32;
+        let mut v = 0.0;
+        for (freq, start) in NOTES {
+            let t = t - start;
+            if t >= 0.0 {
+                let attack = (t / 0.004).min(1.0);
+                let phase = std::f32::consts::TAU * freq * t;
+                v += attack * (-t * 4.5).exp() * (phase.sin() + 0.3 * (phase * 2.0).sin() + 0.12 * (phase * 3.0).sin());
+            }
+        }
+        let sample = ((v * 0.33).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&(RATE as u32).to_le_bytes());
+    wav.extend_from_slice(&(RATE as u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    wav
 }

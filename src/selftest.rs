@@ -396,6 +396,11 @@ pub fn run(args: &[String]) -> i32 {
         if measure {
             println!("metal t={:.6} ns={} previews={}", start.elapsed().as_secs_f64(), METAL_NS.load(Relaxed), SCALED_PREVIEWS.load(Relaxed));
         }
+        if i == 1 && flag(args, "--alert-sound") {
+            if let Err(e) = engine.play_alert_sound("", 0.8, true) {
+                println!("sonido de alerta: {e:#}");
+            }
+        }
         let s = engine.stats();
         let levels = engine.levels();
         println!(

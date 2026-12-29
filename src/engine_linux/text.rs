@@ -500,6 +500,9 @@ pub fn alert_card(alert: &crate::config::TwitchAlert, style: &crate::config::Twi
     let icon = match alert.event {
         TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription => "⭐",
         TwitchAlertEvent::Gift => "🎁",
+        TwitchAlertEvent::Follow => "💜",
+        TwitchAlertEvent::Cheer => "💎",
+        TwitchAlertEvent::Raid => "📣",
     };
 
     let mut guard = FONTS.lock();
@@ -710,4 +713,26 @@ pub fn lower_third_card(l: &crate::config::LowerThird) -> Option<Bitmap> {
         card.draw(s, left, (pad_y + th + gap) as i32, |_, _| 0.78);
     }
     Some(card)
+}
+
+#[cfg(test)]
+mod tests {
+    /// `JOELIVE_DUMP=/carpeta cargo test dumps_alert_cards -- --ignored`: una imagen por tipo de alerta.
+    #[test]
+    #[ignore]
+    fn dumps_alert_cards() {
+        use crate::config::{TwitchAlert, TwitchAlertEvent as E, TwitchAlertStyle};
+        let dir = std::path::PathBuf::from(std::env::var("JOELIVE_DUMP").expect("JOELIVE_DUMP"));
+        let cards = [
+            (E::Follow, "Nuevo seguidor", ""),
+            (E::Cheer, "Manda 250 bits", "Cheer250 para el tema de ayer"),
+            (E::Raid, "Raid con 42 espectadores", ""),
+            (E::Resubscription, "Suscripción de nivel 1 · 12 meses", "¡Un año ya!"),
+        ];
+        for (i, (event, title, text)) in cards.into_iter().enumerate() {
+            let alert = TwitchAlert { key: 1, event, name: "anark0x".into(), color: 0xBF94FF, title: title.into(), text: text.into(), ..TwitchAlert::default() };
+            let card = super::alert_card(&alert, &TwitchAlertStyle::default(), 900.0).expect("tarjeta");
+            image::RgbaImage::from_raw(card.width, card.height, card.rgba).unwrap().save(dir.join(format!("alerta-{i}.png"))).unwrap();
+        }
+    }
 }

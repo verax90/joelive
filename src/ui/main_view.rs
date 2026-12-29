@@ -2999,7 +2999,8 @@ impl PreviewView {
         let mut marks = Vec::new();
         for (canvas, rect) in self.rects(cx) {
             let k = f32::from(rect.size.width) / m.config.canvas_size(canvas).0.max(1) as f32;
-            for source in m.config.active_scene().sources.iter().filter(|s| s.kind.twitch_only()) {
+            // En Linux hay una sola señal: la alerta sale en todos los destinos y en la grabación.
+            for source in m.config.active_scene().sources.iter().filter(|s| !cfg!(target_os = "linux") && s.kind.twitch_only()) {
                 let layout = source.layout(canvas);
                 if !layout.visible || layout.w < 1. || layout.h < 1. {
                     continue;

@@ -1,4 +1,4 @@
-//! Cola de las alertas de Twitch (suscripciones y regalos) que muestran las
+//! Cola de las alertas de Twitch (seguidores, suscripciones, regalos, bits y raids) que muestran las
 //! fuentes «Alertas de Twitch». Se ven de una en una, el tiempo que diga la
 //! fuente; las que llegan mientras tanto esperan su turno.
 
@@ -24,6 +24,8 @@ pub(super) struct AlertQueue {
     pending: VecDeque<Queued>,
     current: Option<Queued>,
     next_key: u64,
+    /// Pruebas pedidas: cada una enseña un tipo distinto.
+    tests: usize,
     /// Quita la que se ve al cumplir su tiempo.
     _timer: Option<Task<()>>,
 }
@@ -55,33 +57,45 @@ impl Chat {
     }
 
     /// Alerta de prueba (desde el editor de la fuente): se ve enseguida en el
-    /// preview, pero no se emite.
+    /// preview, pero no se emite. Cada prueba enseña un tipo: renovación,
+    /// seguidor, bits y raid.
     pub fn test_twitch_alert(&mut self, cx: &mut Context<Self>) {
         let user = self.main.upgrade().and_then(|m| m.read(cx).twitch.read(cx).user.clone());
         let (author, name) = user.map_or_else(|| (String::new(), "midudev".to_string()), |u| (u.login, u.display_name));
+        let (event, title, with_text) = match self.twitch_alerts.tests % 4 {
+            0 => (TwitchAlertEvent::Resubscription, tr("Suscripción de nivel 1 · 12 meses", "Tier 1 subscription · 12 months"), true),
+            1 => (TwitchAlertEvent::Follow, tr("Nuevo seguidor", "New follower"), false),
+            2 => (TwitchAlertEvent::Cheer, tr("Manda 250 bits", "Cheers 250 bits"), true),
+            _ => (TwitchAlertEvent::Raid, tr("Raid con 42 espectadores", "Raid with 42 viewers"), false),
+        };
+        self.twitch_alerts.tests += 1;
         let message = Message {
             platform: Platform::Twitch,
             id: String::new(),
             author,
             name,
             color: Some(0xBF94FF),
-            text: tr(
-                "¡Esto es una alerta de prueba! Sólo se ve aquí, no en el directo.",
-                "This is a test alert! It only shows here, not on stream.",
-            )
-            .into(),
+            text: if with_text {
+                tr(
+                    "¡Esto es una alerta de prueba! Sólo se ve aquí, no en el directo.",
+                    "This is a test alert! It only shows here, not on stream.",
+                )
+                .into()
+            } else {
+                String::new()
+            },
             action: false,
             badges: Vec::new(),
             label: Some(Label {
                 icon: AppIcon::Star,
-                text: tr("Suscripción de nivel 1 · 12 meses", "Tier 1 subscription · 12 months").into(),
+                text: title.into(),
                 color: 0xBF94FF,
             }),
             super_chat: None,
             emotes: Vec::new(),
             avatar: None,
         };
-        let queued = self.queued(TwitchAlertEvent::Resubscription, &message, true);
+        let queued = self.queued(event, &message, true);
         if !message.author.is_empty() {
             self.load_avatar_later(message, cx);
         }
@@ -164,6 +178,14 @@ impl Chat {
     fn next_twitch_alert(&mut self, cx: &mut Context<Self>) {
         let next = self.twitch_alerts.pending.pop_front();
         self.engine.set_twitch_alert(next.as_ref().map(|q| self.with_images(q)));
+        // En las pruebas automáticas no suena nada por los altavoces.
+        #[cfg(all(target_os = "linux", not(test)))]
+        if let Some(queued) = &next
+            && let Some(style) = self.alert_styles(cx).into_iter().find(|s| s.sound && (queued.alert.test || s.shows(queued.alert.event)))
+            && let Err(error) = self.engine.play_alert_sound(&style.sound_path, style.sound_volume.min(100) as f32 / 100.0, !queued.alert.test)
+        {
+            log::warn!("Sonido de la alerta: {error:#}");
+        }
         self.twitch_alerts._timer = next.as_ref().map(|_| {
             let secs = self.alert_styles(cx).first().map_or(TwitchAlertStyle::default().duration_secs, |s| s.duration_secs);
             cx.spawn(async move |this, cx| {

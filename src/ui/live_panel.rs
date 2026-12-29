@@ -1060,6 +1060,7 @@ mod tests {
                 badges: Vec::new(),
                 emotes: Vec::new(),
                 notice: Some((kind, text.into())),
+                bits: 0,
             };
             twitch.update(cx, |t, cx| t.on_chat_event(ChatEvent::Message(message), cx));
         };
@@ -1075,10 +1076,10 @@ mod tests {
         assert_eq!((alert.name.as_str(), alert.title.as_str(), alert.event), ("ana", "Suscripción", TwitchAlertEvent::Subscription));
         assert_eq!(alert.text, "¡gracias!");
         assert!(!alert.test);
-        // Las suscripciones de un regalo múltiple no avisan una a una; la renovación espera.
+        // Las suscripciones de un regalo múltiple no avisan una a una, ni un anuncio; la renovación espera.
         notice(cx, "luis", NoticeKind::Gift { bundled: true }, "Regala una suscripción a Ana");
         notice(cx, "eva", NoticeKind::Subscription { renewal: true }, "Suscripción · 3 meses");
-        notice(cx, "raider", NoticeKind::Raid, "Raid con 10 espectadores");
+        notice(cx, "mod", NoticeKind::Announcement, "Anuncio");
         assert_eq!(chat.read_with(cx, |c, _| c.queued_twitch_alerts()), 1);
         assert_eq!(shown(cx).unwrap().name, "ana");
 
@@ -1097,7 +1098,8 @@ mod tests {
         // En el preview, la fuente va marcada como «Sólo Twitch».
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
         let mut cx = VisualTestContext::from_window(handle, cx);
-        assert!(cx.debug_bounds("twitch-only").is_some());
+        // (En Linux no: allí la alerta sale en todos los destinos.)
+        assert_eq!(cx.debug_bounds("twitch-only").is_some(), !cfg!(target_os = "linux"));
         main.update(&mut cx, |m, _| m.engine.shutdown());
     }
 
