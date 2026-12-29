@@ -75,9 +75,12 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     // pinta 30-60 por segundo): barra lateral y cuerpo van cacheados y sólo se rehacen al cambiar.
     let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
     window.open_dialog(cx, move |dialog, window, _| {
-        // Alto fijo (lo que no cabe se desplaza): al cambiar de sección el diálogo no salta.
-        let height = (super::main_view::content_size(window).height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
-        dialog.w(px(DIALOG_WIDTH)).p_0().child(
+        // Ocupa la ventana entera, con un margen: caben más ajustes sin desplazar
+        // y al cambiar de sección no salta.
+        let content = super::main_view::content_size(window);
+        let height = (content.height - px(DIALOG_MARGIN * 2.)).max(px(360.));
+        let width = (content.width - px(DIALOG_MARGIN * 2.)).max(px(DIALOG_MIN_WIDTH));
+        dialog.w(width).p_0().child(
             h_flex()
                 .h(height)
                 .child(AnyView::from(nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
@@ -87,8 +90,9 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
 }
 
 const SECTIONS: usize = 6;
-const DIALOG_WIDTH: f32 = 880.;
-const DIALOG_HEIGHT: f32 = 640.;
+/// Lo que queda de ventana alrededor de Ajustes.
+const DIALOG_MARGIN: f32 = 24.;
+const DIALOG_MIN_WIDTH: f32 = 640.;
 const NAV_WIDTH: f32 = 208.;
 /// El motor de Linux no tiene todavía todo lo del de macOS: lo que no hace
 /// nada no se enseña.
