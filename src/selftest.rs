@@ -209,6 +209,14 @@ pub fn run(args: &[String]) -> i32 {
     if flag(args, "--system-audio") {
         config.audio.system_enabled = true;
     }
+    // `--alert-media ARCHIVO`: una fuente de alertas con esa imagen o vídeo, y una alerta al segundo.
+    let alert_media = arg_value(args, "--alert-media");
+    if let Some(path) = &alert_media {
+        let style = crate::config::TwitchAlertStyle { media_path: path.clone(), ..Default::default() };
+        let mut source = Source::new("Alertas", SourceKind::TwitchAlerts(style), canvas);
+        (source.x, source.y, source.w, source.h) = (width as f32 * 0.25, height as f32 * 0.1, width as f32 * 0.5, height as f32 * 0.8);
+        scene.sources.push(source);
+    }
     if flag(args, "--record-same") {
         config.output.record_quality = crate::config::RecordQuality::SameAsStream;
     }
@@ -395,6 +403,16 @@ pub fn run(args: &[String]) -> i32 {
         #[cfg(target_os = "macos")]
         if measure {
             println!("metal t={:.6} ns={} previews={}", start.elapsed().as_secs_f64(), METAL_NS.load(Relaxed), SCALED_PREVIEWS.load(Relaxed));
+        }
+        if i == 1 && alert_media.is_some() {
+            engine.set_twitch_alert(Some(crate::config::TwitchAlert {
+                key: 1,
+                event: crate::config::TwitchAlertEvent::Follow,
+                name: "shaina".into(),
+                color: 0xBF94FF,
+                title: "Nuevo seguidor".into(),
+                ..Default::default()
+            }));
         }
         if i == 1 && flag(args, "--alert-sound") {
             if let Err(e) = engine.play_alert_sound("", 0.8, true) {

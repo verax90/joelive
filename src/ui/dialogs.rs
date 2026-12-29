@@ -500,6 +500,7 @@ struct AlertFields {
     bg_opacity: Entity<SliderState>,
     duration: Entity<InputState>,
     sound_path: Entity<InputState>,
+    media_path: Entity<InputState>,
 }
 
 impl AlertFields {
@@ -520,6 +521,7 @@ impl AlertFields {
         }
         style.bg_opacity = self.bg_opacity.read(cx).value().start().clamp(0., 1.);
         style.sound_path = self.sound_path.read(cx).value().trim().to_string();
+        style.media_path = self.media_path.read(cx).value().trim().to_string();
     }
 }
 
@@ -707,6 +709,11 @@ impl SourceEditor {
                     sound_path: field(
                         style.sound_path.clone(),
                         tr("El de Joelive, o /ruta/a/un/sonido.mp3", "Joelive's own, or /path/to/a/sound.mp3"),
+                        cx,
+                    ),
+                    media_path: field(
+                        style.media_path.clone(),
+                        tr("/ruta/a/una/imagen, GIF o vídeo (opcional)", "/path/to/an/image, GIF or video (optional)"),
                         cx,
                     ),
                 });
@@ -1139,6 +1146,21 @@ impl SourceEditor {
                     .child(div().flex_1().child(Input::new(&f.sound_path))),
                 app,
             ),
+            #[cfg(target_os = "linux")]
+            row(
+                tr("Imagen", "Picture"),
+                v_flex()
+                    .gap_1()
+                    .child(Input::new(&f.media_path))
+                    .child(hint(
+                        tr(
+                            "Sale encima de la tarjeta mientras dura la alerta. Un vídeo suena en el directo; deja sitio de alto en la fuente.",
+                            "Shown above the card while the alert lasts. A video plays its sound on stream; leave room for it in the source's height.",
+                        ),
+                        app,
+                    )),
+                app,
+            ),
             row(
                 tr("Letra", "Font"),
                 h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(hint("px", app)))),
@@ -1159,7 +1181,8 @@ impl SourceEditor {
             row(tr("Duración", "Duration"), div().w(px(110.)).child(Input::new(&f.duration).suffix(hint("s", app))), app),
             row(
                 tr("Prueba", "Test"),
-                h_flex().gap_3().child(test).child(hint(
+                // El texto debajo: al lado no cabe y se cortaba.
+                v_flex().gap_1().items_start().child(test).child(hint(
                     if cfg!(target_os = "linux") {
                         tr(
                             "Cada prueba enseña un tipo. Se ve en el preview; con el directo o la grabación en marcha no sale.",

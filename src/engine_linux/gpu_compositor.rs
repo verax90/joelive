@@ -902,9 +902,28 @@ impl GpuCompositor {
                     // Centrada en su rectángulo; si no cabe, se reduce.
                     let fit = (layout.w / iw).min(layout.h / ih).min(1.0);
                     let (w, h) = (iw * fit, ih * fit);
-                    let x = layout.x + (layout.w - w) / 2.0;
-                    let y = layout.y + (layout.h - h) / 2.0 + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
+                    // Su imagen o su vídeo va encima, en el sitio que deja la tarjeta.
+                    let media_key = TexKey::Video(super::alert_media::ALERT_MEDIA);
+                    let gap = (h * 0.12).round();
+                    // Sólo llega la de esta alerta: se va con ella.
+                    let media = (!style.media_path.trim().is_empty())
+                        .then(|| self.textures.get(&media_key).and_then(|t| t.as_ref()))
+                        .flatten()
+                        .map(|t| (t.width as f32, t.height as f32))
+                        .filter(|_| layout.h - h - gap >= 24.0)
+                        .map(|(mw, mh)| {
+                            let fit = (layout.w / mw).min((layout.h - h - gap) / mh).min(1.0);
+                            (mw * fit, mh * fit)
+                        });
+                    let total = h + media.map_or(0.0, |(_, mh)| mh + gap);
+                    let top = layout.y + (layout.h - total) / 2.0 + shown.pose.drop * (h * 0.4).clamp(16.0, 64.0);
                     let alpha = opacity * shown.pose.opacity;
+                    if let Some((mw, mh)) = media {
+                        let dst = ndc((layout.x + (layout.w - mw) / 2.0, top, mw, mh), cw, ch);
+                        quads.push((Quad { dst, uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4], fx: Fx::default() }, media_key));
+                    }
+                    let x = layout.x + (layout.w - w) / 2.0;
+                    let y = top + media.map_or(0.0, |(_, mh)| mh + gap);
                     quads.push((Quad { dst: ndc((x, y, w, h), cw, ch), uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4], fx: Fx::default() }, key));
                     continue;
                 }

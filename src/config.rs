@@ -1457,6 +1457,8 @@ pub struct TwitchAlertStyle {
     pub sound_path: String,
     /// En tanto por ciento.
     pub sound_volume: u32,
+    /// Imagen, GIF o vídeo que sale encima de la tarjeta; vacío, ninguno.
+    pub media_path: String,
 }
 
 impl Default for TwitchAlertStyle {
@@ -1478,6 +1480,7 @@ impl Default for TwitchAlertStyle {
             sound: true,
             sound_path: String::new(),
             sound_volume: 80,
+            media_path: String::new(),
         }
     }
 }

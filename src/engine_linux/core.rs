@@ -497,6 +497,8 @@ struct Inner {
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
     chat: Mutex<ChatState>,
     alert: Mutex<Spotlight<crate::config::TwitchAlert>>,
+    /// Lo que acompaña a la alerta a la vista (su clave y su imagen o vídeo, si lleva).
+    alert_media: Mutex<Option<(u64, Option<super::alert_media::AlertMedia>)>>,
     /// Dónde ha quedado el mensaje actual en cada lienzo (para la X de la interfaz).
     chat_rect: Mutex<[Option<(f32, f32, f32, f32)>; 2]>,
     /// Tamaño nativo de cada fuente con imagen (ver `native_size`).
@@ -561,6 +563,7 @@ impl Engine {
             chat_messages: Mutex::default(),
             chat: Mutex::default(),
             alert: Mutex::default(),
+            alert_media: Mutex::default(),
             replay: Mutex::default(),
             replay_opening: AtomicBool::new(false),
             replay_secs: Arc::new(AtomicU32::new(longest_replay(&config.scenes))),
@@ -664,6 +667,32 @@ impl Engine {
 
     /// Muestra (o quita) una alerta en las fuentes «Alertas de Twitch».
     pub fn set_twitch_alert(&self, alert: Option<crate::config::TwitchAlert>) {
+        // La misma alerta (llega su foto) sigue con lo que ya tenía.
+        let fresh = alert.as_ref().filter(|alert| self.inner.alert_media.lock().as_ref().map(|(key, _)| *key) != Some(alert.key));
+        let opened = fresh.map(|alert| {
+            let scene = self.inner.scene.lock().clone();
+            let path = scene.sources.iter().find_map(|s| match &s.kind {
+                SourceKind::TwitchAlerts(style) if (alert.test || style.shows(alert.event)) && !style.media_path.trim().is_empty() => {
+                    Some(style.media_path.clone())
+                }
+                _ => None,
+            });
+            // Antes de abrir el nuevo se cierra el anterior (su sonido se corta).
+            // Se abre sin el cerrojo: un GIF tarda y el lienzo no espera.
+            *self.inner.alert_media.lock() = None;
+            let media = path.and_then(|path| {
+                // Una prueba no suena en el directo.
+                super::alert_media::AlertMedia::open(&path, alert.test, &self.inner.mixer)
+                    .map_err(|e| log::warn!("Imagen o vídeo de la alerta: {e:#}"))
+                    .ok()
+            });
+            (alert.key, media)
+        });
+        // Los dos a la vez: el lienzo no ve la imagen sin su alerta (y la tiraría).
+        let mut media = self.inner.alert_media.lock();
+        if opened.is_some() {
+            *media = opened;
+        }
         self.inner.alert.lock().set(alert.map(Arc::new), Instant::now());
     }
 
@@ -1331,7 +1360,7 @@ impl Engine {
                     }
                     current.as_mut().and_then(Replay::frame)
                 };
-                let frames = Frames {
+                let mut frames = Frames {
                     replay,
                     spectrum: levels,
                     screen: inner.screen.lock().capture.as_ref().and_then(|c| c.latest()),
@@ -1360,6 +1389,20 @@ impl Engine {
                     messages: inner.chat_messages.lock().clone(),
                     live: session.is_some(),
                 };
+                // La imagen o el vídeo de la alerta dura lo que ella a la vista.
+                {
+                    let mut media = inner.alert_media.lock();
+                    let pending = inner.alert.lock().current.is_some();
+                    match (&frames.alert, media.as_ref()) {
+                        (None, Some(_)) if !pending => *media = None,
+                        (Some(shown), Some((key, Some(media)))) if shown.message.key == *key => {
+                            if let Some(frame) = media.latest(Instant::now()) {
+                                frames.videos.insert(super::alert_media::ALERT_MEDIA, frame);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let screen = frames.screen.as_ref();
                 if !gpu_tried && std::env::var_os("JOELIVE_CPU_COMPOSITOR").is_some() {
                     log::info!("JOELIVE_CPU_COMPOSITOR: se compone en la CPU");
@@ -1768,6 +1811,7 @@ impl Engine {
         self.inner.cameras.lock().clear();
         self.inner.videos.lock().clear();
         self.inner.browsers.lock().clear();
+        *self.inner.alert_media.lock() = None;
         self.stop_replay();
         *self.inner.audio.lock() = AudioSessions::default();
         self.inner.mixer.shutdown();

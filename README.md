@@ -15,7 +15,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 
 - **Several destinations at once**: Twitch, YouTube, Kick, X, Facebook, LinkedIn or any RTMP server. Encoded once, sent to all.
 - **Vertical canvas**: a second picture, 1080×1920, 720×1280 or 4:5, with its own position, crop and visibility for every source, sent to Instagram, TikTok or a second YouTube signal while the landscape one goes to the rest. It can be recorded too, to a second MP4 next to the main one, ready for Shorts or Reels. Turn it on in Settings › Video.
-- **Sources**: screen or window, cameras, video files, images, text, countdowns, lower thirds, chat and Twitch alerts (followers, bits, raids, subscriptions and gifts, with a sound).
+- **Sources**: screen or window, cameras, video files, images, text, countdowns, lower thirds, chat and Twitch alerts (followers, bits, raids, subscriptions and gifts, with a sound and your own picture, GIF or video).
 - **Camera background removal** without a green screen, on your own computer.
 - **Scenes** with cut, fade, fade to black or move transitions.
 - **Soundboard** with shortcuts that also work from other apps on GNOME.

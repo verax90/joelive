@@ -283,7 +283,7 @@ fn run(shared: &Shared, url: &str, (width, height): (usize, usize), fps: u32, cs
 }
 
 /// De RGBA sin premultiplicar (GdkPixbuf) a BGRA premultiplicado.
-fn to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
+pub(super) fn to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = vec![0u8; rgba.len()];
     premultiply_into(rgba, &mut bgra);
     bgra
