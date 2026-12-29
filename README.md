@@ -18,7 +18,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - **Sources**: screen or window, cameras, video files, images, text, countdowns, lower thirds, chat and Twitch alerts (followers, bits, raids, subscriptions and gifts, with a sound and your own picture, GIF or video).
 - **Camera background removal** without a green screen, on your own computer.
 - **Scenes** with cut, fade, fade to black or move transitions.
-- **Soundboard** with shortcuts that also work from other apps on GNOME.
+- **Soundboard** with shortcuts that also work from other apps on GNOME. Eight sounds come built in.
 - **Voice**: a low-cut filter and a compressor on the mic, and a leveler that keeps your voice at the same volume whether you speak softly, loudly, close or far. It holds still in silence, so room noise is not raised.
 - **Profiles**: each one keeps its own scenes, quality, audio and soundboard. Start one from the current profile or from scratch. Export one to a single file, with the pictures, videos and sounds it uses and no keys or accounts, and import it on another computer. Or upload it to a hidden Joelive folder in your Google Drive and bring it from there on the other one.
 - **Pause the recording** and go on in the same file, with no gap.
@@ -44,7 +44,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 On Ubuntu 24.04 or later, with Wayland and PipeWire:
 
 ```sh
-sudo apt install ./joelive_0.1.12_amd64.deb
+sudo apt install ./joelive_0.1.13_amd64.deb
 ```
 
 Video is encoded on the GPU through VA-API (Intel and AMD) and on the CPU with x264 when that isn't available. Very recent Intel GPUs may need a newer `intel-media-va-driver` than the one in Ubuntu 24.04.
