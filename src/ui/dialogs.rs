@@ -1162,8 +1162,8 @@ impl SourceEditor {
                 h_flex().gap_3().child(test).child(hint(
                     if cfg!(target_os = "linux") {
                         tr(
-                            "Cada prueba enseña un tipo. Si estás en directo, se ve también allí (sin sonido).",
-                            "Each test shows one kind. If you are live, it shows there too (without sound).",
+                            "Cada prueba enseña un tipo. Se ve en el preview; con el directo o la grabación en marcha no sale.",
+                            "Each test shows one kind. Shown in the preview; not while streaming or recording.",
                         )
                     } else {
                         tr("Se ve en el preview; no se emite.", "Shown in the preview; not streamed.")
