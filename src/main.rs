@@ -24,6 +24,8 @@ mod profiles;
 mod scene_templates;
 #[cfg(target_os = "linux")]
 mod favorites;
+#[cfg(target_os = "linux")]
+mod tts;
 mod obs_import;
 #[cfg(target_os = "linux")]
 mod remote;

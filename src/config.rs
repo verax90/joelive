@@ -2173,6 +2173,44 @@ pub enum ChatAlerts {
     Off,
 }
 
+/// Con qué voz se lee el chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReaderVoice {
+    /// Piper: suena natural y entra en el directo. Se descarga la primera vez.
+    #[default]
+    Natural,
+    /// La del escritorio (`spd-say`): sin descargar nada, suena por los altavoces.
+    System,
+}
+
+/// En qué idioma lee el chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReaderLanguage {
+    #[default]
+    Spanish,
+    Catalan,
+    English,
+}
+
+/// El lector de chat: dice en voz alta lo que escribe la gente.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatReader {
+    pub enabled: bool,
+    pub voice: ReaderVoice,
+    pub language: ReaderLanguage,
+    /// 0..1.
+    pub volume: f32,
+    /// Dice quién escribe antes del mensaje.
+    pub names: bool,
+}
+
+impl Default for ChatReader {
+    fn default() -> Self {
+        Self { enabled: false, voice: ReaderVoice::Natural, language: ReaderLanguage::Spanish, volume: 0.6, names: true }
+    }
+}
+
 /// Preferencias de la ventana que se recuerdan entre sesiones.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2199,6 +2237,8 @@ pub struct UiSettings {
     pub chat_alerts: ChatAlerts,
     /// Sin sonido al llegar un aviso del chat.
     pub chat_alerts_muted: bool,
+    /// El lector de chat.
+    pub chat_reader: ChatReader,
     /// Lienzos ocultos en el preview cuando hay lienzo vertical (siempre se ve alguno).
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.

@@ -648,6 +648,14 @@ impl Engine {
         self.inner.sounds.play(path, volume, &self.inner.mixer, to_mix)
     }
 
+    /// Dice una frase del lector de chat (un WAV recién hecho): por los
+    /// altavoces y en el directo.
+    pub fn play_speech(&self, path: &str, volume: f32) -> Result<()> {
+        // Con el audio del sistema capturado, ya entra por ahí.
+        let to_mix = self.inner.audio.lock().system.is_none();
+        self.inner.sounds.play_fresh(path, volume, &self.inner.mixer, to_mix)
+    }
+
     /// El sonido de una alerta de Twitch (`path` vacío: el de Joelive).
     /// `on_stream: false` es una prueba: sólo por los altavoces.
     pub fn play_alert_sound(&self, path: &str, volume: f32, on_stream: bool) -> Result<()> {

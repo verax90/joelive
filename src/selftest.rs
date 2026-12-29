@@ -432,6 +432,22 @@ pub fn run(args: &[String]) -> i32 {
             let path = crate::engine::sounds::builtin_files().ok().and_then(|paths| paths.get(n).cloned());
             println!("sonido de serie {n}: {:?}", path.as_ref().map(|p| engine.play_sound(p, 0.8).map_err(|e| e.to_string())));
         }
+        // `--say "UNA|OTRA"`: el lector de chat dice esas frases, una tras otra, desde el segundo 1.
+        if i == 1 && let Some(text) = arg_value(args, "--say") {
+            let speaker = engine.clone();
+            let reader = crate::tts::Reader::new(Box::new(move |wav, volume| speaker.play_speech(&wav.to_string_lossy(), volume)));
+            match reader {
+                Ok(reader) => {
+                    let settings = crate::config::ChatReader { enabled: true, ..Default::default() };
+                    for phrase in text.split('|') {
+                        reader.say(phrase.to_string(), &settings);
+                    }
+                    // Su hilo sigue hasta acabar la cola.
+                    std::mem::forget(reader);
+                }
+                Err(e) => println!("lector de chat: {e:#}"),
+            }
+        }
         if i == 1 && flag(args, "--alert-sound") {
             if let Err(e) = engine.play_alert_sound("", 0.8, true) {
                 println!("sonido de alerta: {e:#}");

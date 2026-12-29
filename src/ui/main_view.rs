@@ -136,7 +136,17 @@ struct Drag {
 }
 
 /// Estado de la aplicación y toda la lógica de edición. No es una vista.
+/// La descarga de la voz natural del lector de chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoiceInstall {
+    #[default]
+    Idle,
+    Busy,
+    Failed,
+}
+
 pub struct MainView {
+    pub voice_install: VoiceInstall,
     pub config: Config,
     pub engine: Engine,
     /// Tamaño de la interfaz con el que se abrió la app (cambiarlo se aplica al reabrir).
@@ -330,6 +340,7 @@ impl MainView {
             youtube,
             updater,
             chat_highlight: None,
+            voice_install: VoiceInstall::Idle,
             editing: Canvas::Main,
             viewers: Viewers::default(),
             ticker,
@@ -654,6 +665,33 @@ impl MainView {
     pub fn zoom_chat(&mut self, steps: i32, cx: &mut Context<Self>) {
         self.config.ui.chat_zoom = (self.config.ui.chat_zoom + steps).clamp(-3, 10);
         self.chat_look_changed(cx);
+    }
+
+    /// Descarga la voz natural del lector de chat en su idioma.
+    #[cfg(target_os = "linux")]
+    pub fn install_voice(&mut self, cx: &mut Context<Self>) {
+        if self.voice_install == VoiceInstall::Busy {
+            return;
+        }
+        self.voice_install = VoiceInstall::Busy;
+        cx.notify();
+        let language = self.config.ui.chat_reader.language;
+        let install = cx.background_spawn(async move { crate::tts::install(language, &mut |_| {}).map_err(|e| format!("{e:#}")) });
+        cx.spawn(async move |this, cx| {
+            let installed = install.await;
+            this.update(cx, |this, cx| {
+                this.voice_install = match installed {
+                    Ok(()) => VoiceInstall::Idle,
+                    Err(error) => {
+                        log::warn!("Voz del lector de chat: {error}");
+                        VoiceInstall::Failed
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Tras cambiar el aspecto del chat en `config.ui`.

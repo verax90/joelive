@@ -119,7 +119,7 @@ fn section_lead(ix: usize) -> &'static str {
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
         3 => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
-        _ if LINUX => tr("Idioma, tamaño de la interfaz y avisos del chat.", "Language, interface size and chat alerts."),
+        _ if LINUX => tr("Idioma, tamaño de la interfaz, avisos del chat y lector de chat.", "Language, interface size, chat alerts and the chat reader."),
         _ => tr("Idioma, notificaciones, avisos del chat y botones del ratón.", "Language, notifications, chat alerts and mouse buttons."),
     }
 }
@@ -476,6 +476,139 @@ fn choice<T: Clone + PartialEq + 'static>(
     super::dropdown(id, options, current, disabled, move |value, _, cx| {
         weak.update(cx, |m, cx| apply(m, value, cx)).ok();
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reader_group(_: &Entity<MainView>, _: &MainView, _: &App) -> Option<Div> {
+    None
+}
+
+/// El lector de chat: encenderlo, su voz y probarla.
+#[cfg(target_os = "linux")]
+fn reader_group(main: &Entity<MainView>, m: &MainView, cx: &App) -> Option<Div> {
+    use super::main_view::VoiceInstall;
+    use crate::config::{ReaderLanguage, ReaderVoice};
+    let reader = m.config.ui.chat_reader.clone();
+    let off = !reader.enabled;
+    let missing = reader.voice == ReaderVoice::Natural && !crate::tts::installed(reader.language);
+    let voice_action = if missing {
+        let busy = m.voice_install == VoiceInstall::Busy;
+        let label = if busy {
+            tr("Descargando…", "Downloading…").to_string()
+        } else {
+            trf!("Descargar ({} MB)", "Download ({} MB)", crate::tts::DOWNLOAD_MB)
+        };
+        Button::new("reader-install").small().outline().label(label).disabled(busy).on_click(on(main, |m, _, _, cx| m.install_voice(cx)))
+    } else {
+        Button::new("reader-test").small().outline().label(tr("Probar", "Test")).on_click(on(main, |m, _, _, cx| {
+            let text = match m.config.ui.chat_reader.language {
+                ReaderLanguage::Spanish => "Así suena el lector de chat de Joelive.",
+                ReaderLanguage::Catalan => "Així sona el lector de xat de Joelive.",
+                ReaderLanguage::English => "This is how Joelive's chat reader sounds.",
+            };
+            m.chat.update(cx, |c, _| c.say(text.into()));
+        }))
+    };
+    let voice_hint = match (&m.voice_install, missing) {
+        (VoiceInstall::Failed, true) => tr(
+            "No se pudo descargar. Comprueba la conexión y vuelve a intentarlo.",
+            "Couldn't download it. Check your connection and try again.",
+        ),
+        (_, true) => tr(
+            "La voz natural se descarga una vez y luego funciona sin conexión. Mientras tanto lee la del sistema, que sólo suena por tus altavoces.",
+            "The natural voice is downloaded once and then works offline. Until then the system one reads, on your speakers only.",
+        ),
+        _ if reader.voice == ReaderVoice::Natural => tr(
+            "Se oye en tu equipo y en el directo.",
+            "Plays on your computer and on the stream.",
+        ),
+        _ => tr(
+            "La voz del sistema sólo suena por tus altavoces; entra en el directo si emites el audio del sistema.",
+            "The system voice only plays on your speakers; viewers hear it if you stream system audio.",
+        ),
+    };
+    let rows = [
+        row(
+            tr("Leer el chat en voz alta", "Read chat aloud"),
+            Some(tr(
+                "Dice lo que escribe la gente. Se salta tus mensajes, los comandos, los enlaces y los bots.",
+                "Says what people write. Skips your own messages, commands, links and bots.",
+            )),
+            Switch::new("reader-on").checked(reader.enabled).on_change(on(main, |m, on: &bool, _, cx| {
+                m.config.ui.chat_reader.enabled = *on;
+                m.chat_look_changed(cx);
+            })),
+            cx,
+        ),
+        row(
+            tr("Voz", "Voice"),
+            Some(voice_hint),
+            h_flex()
+                .gap_2()
+                .child(voice_action)
+                .child(choice(
+                    "reader-voice",
+                    main,
+                    vec![
+                        (tr("Natural", "Natural").into(), ReaderVoice::Natural),
+                        (tr("Del sistema", "System").into(), ReaderVoice::System),
+                    ],
+                    reader.voice,
+                    off,
+                    |m, voice, cx| {
+                        m.config.ui.chat_reader.voice = voice;
+                        m.chat_look_changed(cx);
+                    },
+                )),
+            cx,
+        ),
+        row(
+            tr("Idioma de la voz", "Voice language"),
+            None,
+            choice(
+                "reader-language",
+                main,
+                vec![
+                    ("Español".into(), ReaderLanguage::Spanish),
+                    ("Català".into(), ReaderLanguage::Catalan),
+                    ("English".into(), ReaderLanguage::English),
+                ],
+                reader.language,
+                off,
+                |m, language, cx| {
+                    m.config.ui.chat_reader.language = language;
+                    m.chat_look_changed(cx);
+                },
+            ),
+            cx,
+        ),
+        row(
+            tr("Volumen de la voz", "Voice volume"),
+            None,
+            choice(
+                "reader-volume",
+                main,
+                [20, 40, 60, 80, 100].into_iter().map(|percent| (format!("{percent} %"), percent)).collect(),
+                ((reader.volume * 5.0).round() as i32 * 20).clamp(20, 100),
+                off,
+                |m, percent, cx| {
+                    m.config.ui.chat_reader.volume = percent as f32 / 100.0;
+                    m.chat_look_changed(cx);
+                },
+            ),
+            cx,
+        ),
+        row(
+            tr("Decir quién escribe", "Say who is writing"),
+            None,
+            Switch::new("reader-names").checked(reader.names).disabled(off).on_change(on(main, |m, on: &bool, _, cx| {
+                m.config.ui.chat_reader.names = *on;
+                m.chat_look_changed(cx);
+            })),
+            cx,
+        ),
+    ];
+    Some(group(tr("Lector de chat", "Chat reader"), rows, cx))
 }
 
 /// Título de un grupo de ajustes, en mayúsculas sobre su tarjeta.
@@ -1614,6 +1747,7 @@ impl SettingsView {
                 cx,
             ))
             .child(group(tr("Chat", "Chat"), chat_rows, cx))
+            .children(reader_group(main, m, cx))
             // Los botones extra del ratón todavía no se leen en Linux.
             .when(!LINUX, |el| el.child(
                 v_flex()

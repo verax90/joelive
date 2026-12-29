@@ -240,7 +240,16 @@ pub struct Chat {
     twitch_badges: bool,
     /// Alertas para las fuentes «Alertas de Twitch».
     twitch_alerts: twitch_alerts::AlertQueue,
+    /// Ver `UiSettings::chat_reader`.
+    reader_settings: crate::config::ChatReader,
+    /// La voz del lector; se crea la primera vez que hay algo que decir.
+    #[cfg(target_os = "linux")]
+    reader: Option<crate::tts::Reader>,
 }
+
+/// Bots habituales del chat: lo que dicen no se lee en voz alta.
+#[cfg(target_os = "linux")]
+const READER_SKIPS: [&str; 7] = ["nightbot", "streamelements", "streamlabs", "moobot", "fossabot", "wizebot", "soundalerts"];
 
 impl Chat {
     pub fn new(main: WeakEntity<MainView>, engine: Engine, ui: &UiSettings, cx: &mut Context<Self>) -> Self {
@@ -267,6 +276,9 @@ impl Chat {
             zoom: ui.chat_zoom,
             twitch_badges: ui.twitch_badges,
             twitch_alerts: Default::default(),
+            reader_settings: ui.chat_reader.clone(),
+            #[cfg(target_os = "linux")]
+            reader: None,
         }
     }
 
@@ -275,6 +287,7 @@ impl Chat {
         self.twitch_badges = ui.twitch_badges;
         self.alerts_from = ui.chat_alerts;
         self.alerts_muted = ui.chat_alerts_muted;
+        self.reader_settings = ui.chat_reader.clone();
         self.scroller.update(cx, |s, cx| s.remeasure(cx));
         cx.notify();
     }
@@ -309,6 +322,36 @@ impl Chat {
         self.engine.play_alert();
     }
 
+    /// Lo que el lector de chat diría de `message` (nada si está apagado, es
+    /// del propio canal, de un bot o no hay qué leer).
+    #[cfg(target_os = "linux")]
+    fn spoken(&self, message: &Message) -> Option<String> {
+        if !self.reader_settings.enabled || message.from_owner() || READER_SKIPS.contains(&message.author.to_lowercase().as_str()) {
+            return None;
+        }
+        let emotes: Vec<_> = message.emotes.iter().map(|e| e.range.clone()).collect();
+        crate::tts::phrase(&message.name, &message.text, &emotes, &self.reader_settings)
+    }
+
+    /// Dice `text` con la voz del lector de chat.
+    #[cfg(target_os = "linux")]
+    pub fn say(&mut self, text: String) {
+        if cfg!(test) {
+            return;
+        }
+        if self.reader.is_none() {
+            let engine = self.engine.clone();
+            let play: crate::tts::Play = Box::new(move |wav, volume| engine.play_speech(&wav.to_string_lossy(), volume));
+            match crate::tts::Reader::new(play) {
+                Ok(reader) => self.reader = Some(reader),
+                Err(error) => log::warn!("Lector de chat: {error:#}"),
+            }
+        }
+        if let Some(reader) = &self.reader {
+            reader.say(text, &self.reader_settings);
+        }
+    }
+
     pub fn alerts(&self) -> &[(u64, Message)] {
         &self.alerts
     }
@@ -335,6 +378,12 @@ impl Chat {
                 for emote in &message.emotes {
                     self.load_picture(&emote.url, cx);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Line::Message(message) = &line
+                && let Some(text) = self.spoken(message)
+            {
+                self.say(text);
             }
             let key = self.next_key;
             self.next_key += 1;
@@ -1228,6 +1277,27 @@ mod tests {
             c.set_look(&UiSettings::default(), cx);
             c.push_batch((0..10).map(|_| Line::Message(mention(vec![]))), cx);
             assert_eq!(c.alerts().len(), MAX_ALERTS);
+        });
+        main.update(cx, |m, _| m.engine.shutdown());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn the_reader_reads_viewers_only(cx: &mut TestAppContext) {
+        use crate::config::ChatReader;
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        chat.update(cx, |c, cx| {
+            let viewer = message(vec![], None);
+            assert_eq!(c.spoken(&viewer), None, "apagado no lee");
+            c.set_look(&UiSettings { chat_reader: ChatReader { enabled: true, ..Default::default() }, ..Default::default() }, cx);
+            assert_eq!(c.spoken(&viewer).as_deref(), Some("Ana dice: hola"));
+            assert_eq!(c.spoken(&message(vec![Badge::Owner], None)), None, "lo propio no se lee");
+            assert_eq!(c.spoken(&Message { author: "Nightbot".into(), ..viewer.clone() }), None);
+            assert_eq!(c.spoken(&Message { text: "!redes".into(), ..viewer.clone() }), None);
+            // En las pruebas no suena nada.
+            c.push(Line::Message(viewer), cx);
+            assert!(c.reader.is_none());
         });
         main.update(cx, |m, _| m.engine.shutdown());
     }

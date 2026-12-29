@@ -41,6 +41,15 @@ impl Sounds {
         self.play_to(path, volume, mixer, to_mix, true)
     }
 
+    /// Como `play`, para un archivo que cambia cada vez (la voz del lector de
+    /// chat): no se guarda descodificado.
+    pub fn play_fresh(&self, path: &str, volume: f32, mixer: &Arc<Mixer>, to_mix: bool) -> Result<()> {
+        self.decoded.lock().remove(path);
+        let played = self.play_to(path, volume, mixer, to_mix, true);
+        self.decoded.lock().remove(path);
+        played
+    }
+
     /// Un aviso para quien emite: sólo por los altavoces, con el sonido de
     /// mensaje del escritorio (si no está instalado, en silencio).
     pub fn play_alert(&self, mixer: &Arc<Mixer>) {
