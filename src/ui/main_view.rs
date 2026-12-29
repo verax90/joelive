@@ -1051,6 +1051,14 @@ impl MainView {
         .detach();
     }
 
+    /// Añade un archivo a la botonera (si no está ya).
+    pub fn add_sound_file(&mut self, name: String, path: String, cx: &mut Context<Self>) {
+        if !self.config.soundboard.iter().any(|s| s.path == path) {
+            self.config.soundboard.push(crate::config::Sound { id: crate::config::new_id(), name, path, ..Default::default() });
+            self.settings_changed(cx);
+        }
+    }
+
     /// Añade a la botonera los sonidos de serie que falten.
     #[cfg(target_os = "linux")]
     pub fn add_builtin_sounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2207,6 +2215,16 @@ impl Shell {
         let preview = cx.new(|cx| PreviewView::new(main.clone(), engine, preview_rx, meters.clone(), cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // `JOELIVE_OPEN_FAVORITES=<búsqueda>`: arranca con «Mis favoritos» abierto (para capturas).
+        #[cfg(target_os = "linux")]
+        if let Ok(query) = std::env::var("JOELIVE_OPEN_FAVORITES") {
+            let main = main.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = cx.update(|window, cx| super::favorites::open_with(main.clone(), &query, window, cx));
+            })
+            .detach();
+        }
         // `JOELIVE_OPEN_SETTINGS=<pestaña>`: arranca con Ajustes abierto (para capturas).
         if let Some(tab) = std::env::var("JOELIVE_OPEN_SETTINGS").ok().and_then(|v| v.parse::<usize>().ok()) {
             let main = main.clone();
@@ -4734,6 +4752,15 @@ impl Dock {
                         #[cfg(target_os = "linux")]
                         _m.add_builtin_sounds(_window, _cx);
                     })),
+                )
+                .child(
+                    tool("sound-favorites", IconName::Star, tr("Mis favoritos: elegir y descargar", "My favourites: pick and download")).on_click({
+                        let _main = main.clone();
+                        move |_: &ClickEvent, _window, _cx| {
+                            #[cfg(target_os = "linux")]
+                            super::favorites::open(_main.clone(), _window, _cx);
+                        }
+                    }),
                 )
             })
             .child(

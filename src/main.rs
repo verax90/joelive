@@ -22,6 +22,8 @@ mod requirements;
 mod profiles;
 #[cfg(target_os = "linux")]
 mod scene_templates;
+#[cfg(target_os = "linux")]
+mod favorites;
 mod obs_import;
 #[cfg(target_os = "linux")]
 mod remote;

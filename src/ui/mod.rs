@@ -4,6 +4,8 @@ mod about;
 mod accounts;
 mod clipboard;
 mod dialogs;
+#[cfg(target_os = "linux")]
+mod favorites;
 mod gpu;
 mod history;
 // Joelive: el preview de Linux se pinta como imagen (en macOS, como superficie).
