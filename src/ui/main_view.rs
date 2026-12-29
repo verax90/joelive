@@ -385,10 +385,26 @@ impl MainView {
             || mics != self.mics
             || default_mic != self.default_mic
             || running != self.running_countdowns;
+        // Una cuenta atrás a la vista que acaba de llegar a cero puede cambiar de escena.
+        let now = now_ms();
+        let next = self
+            .config
+            .active_scene()
+            .sources
+            .iter()
+            .filter(|s| s.visible && self.running_countdowns.contains(&s.id) && !running.contains(&s.id))
+            .find_map(|s| match &s.kind {
+                SourceKind::Countdown(c) if c.is_finished(now) => c.then_scene,
+                _ => None,
+            })
+            .filter(|id| self.config.scenes.iter().any(|s| s.id == *id));
         self.stats = stats;
         self.mics = mics;
         self.default_mic = default_mic;
         self.running_countdowns = running;
+        if let Some(id) = next {
+            self.select_scene(id, cx);
+        }
         if self.save_failed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.dirty = true;
         }

@@ -1975,6 +1975,17 @@ impl SourceEditor {
         let app: &App = cx;
         let editor = cx.entity().downgrade();
         let now = now_ms();
+        // Las demás escenas, para «Y después».
+        let other_scenes: Vec<(SharedString, Option<u64>)> = self
+            .main
+            .upgrade()
+            .map(|main| {
+                let config = &main.read(cx).config;
+                let scenes = config.scenes.iter().filter(|s| s.id != config.active_scene);
+                scenes.map(|s| (trf!("Pasar a «{}»", "Switch to “{}”", s.name).into(), Some(s.id))).collect()
+            })
+            .unwrap_or_default();
+        let known_scenes: Vec<u64> = other_scenes.iter().filter_map(|(_, id)| *id).collect();
         let clock = c.clock_text(now);
         let (status, toggle_label, toggle_icon) = match c.state {
             CountdownState::Stopped => (trf!("Parada · {clock}", "Stopped · {clock}"), tr("Iniciar", "Start"), AppIcon::Play),
@@ -2053,6 +2064,18 @@ impl SourceEditor {
             ),
             row(tr("Texto antes", "Text before"), Input::new(&f.prefix), app),
             row(tr("Al terminar", "When finished"), Input::new(&f.end_text), app),
+            row(
+                tr("Y después", "And then"),
+                countdown_picker(
+                    "countdown-then",
+                    editor.clone(),
+                    std::iter::once((tr("Seguir en esta escena", "Stay on this scene").into(), None)).chain(other_scenes).collect(),
+                    // Una escena borrada cuenta como ninguna.
+                    c.then_scene.filter(|id| known_scenes.contains(id)),
+                    |c, v| c.then_scene = v,
+                ),
+                app,
+            ),
             row(
                 tr("Formato", "Format"),
                 countdown_picker(

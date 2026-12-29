@@ -767,6 +767,8 @@ pub struct Countdown {
     pub auto_start: bool,
     /// Vuelve a la duración completa al pasar a verse.
     pub auto_reset: bool,
+    /// Al llegar a cero estando a la vista, se pasa a esta escena.
+    pub then_scene: Option<u64>,
 }
 
 impl Default for Countdown {
@@ -777,6 +779,7 @@ impl Default for Countdown {
             style: CountdownStyle::default(),
             auto_start: true,
             auto_reset: true,
+            then_scene: None,
         }
     }
 }

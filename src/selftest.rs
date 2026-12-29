@@ -209,6 +209,12 @@ pub fn run(args: &[String]) -> i32 {
     if flag(args, "--system-audio") {
         config.audio.system_enabled = true;
     }
+    // `--music-template`: la escena es la plantilla «Sesión musical».
+    if flag(args, "--music-template") {
+        let mut config = crate::config::Config::default();
+        (config.video.width, config.video.height) = (width, height);
+        scene.sources = crate::scene_templates::SceneTemplate::Music.build(&config).sources;
+    }
     // `--now-playing`: una fuente «Ahora suena» (lee el reproductor que haya en el bus).
     if flag(args, "--now-playing") {
         let kind = SourceKind::NowPlaying(crate::config::LowerThird::now_playing());

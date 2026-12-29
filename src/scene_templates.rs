@@ -1,7 +1,7 @@
 //! Escenas ya montadas con las fuentes de siempre: se crean desde el «+» de
 //! Escenas y a partir de ahí se editan como cualquier otra.
 
-use crate::config::{Canvas, Config, Countdown, Scene, Source, SourceKind, Visualizer};
+use crate::config::{Canvas, Config, Countdown, LowerThird, Scene, Source, SourceKind, Visualizer};
 use crate::engine::{compositor, text};
 use crate::i18n::tr;
 
@@ -17,16 +17,19 @@ pub enum SceneTemplate {
     Break,
     /// La despedida.
     Ending,
+    /// Para tocar o pinchar: lo que suena, el chat y las alertas, y sitio para la cámara.
+    Music,
 }
 
 impl SceneTemplate {
-    pub const ALL: [SceneTemplate; 3] = [SceneTemplate::Starting, SceneTemplate::Break, SceneTemplate::Ending];
+    pub const ALL: [SceneTemplate; 4] = [SceneTemplate::Starting, SceneTemplate::Break, SceneTemplate::Ending, SceneTemplate::Music];
 
     pub fn label(self) -> &'static str {
         match self {
             SceneTemplate::Starting => tr("Empezamos", "Starting soon"),
             SceneTemplate::Break => tr("Ahora vuelvo", "Be right back"),
             SceneTemplate::Ending => tr("Se acabó", "Stream ended"),
+            SceneTemplate::Music => tr("Sesión musical", "Music session"),
         }
     }
 
@@ -97,6 +100,26 @@ impl SceneTemplate {
                     let link = format!("twitch.tv/{}", account.login);
                     sources.push(label(tr("Redes", "Links"), &link, 46.0, WHITE, 0.5, 0.58, 0.9));
                 }
+            }
+            SceneTemplate::Music => {
+                // Cajas en fracciones del lienzo: en horizontal el chat va a la derecha y
+                // el hueco del centro queda para la cámara; en vertical, todo apilado.
+                let tall = ch > cw;
+                let boxed = |name: &str, kind: SourceKind, (x, y, w, h): (f32, f32, f32, f32)| {
+                    let mut source = Source::new(name, kind, size);
+                    (source.x, source.y, source.w, source.h) = ((cw * x).round(), (ch * y).round(), (cw * w).round(), (ch * h).round());
+                    source
+                };
+                let (x, y, max) = if tall { (0.5, 0.07, 0.9) } else { (0.33, 0.1, 0.56) };
+                sources.push(label(title, tr("Sesión musical", "Music session"), 84.0, WHITE, x, y, max));
+                let alerts = if tall { (0.1, 0.14, 0.8, 0.22) } else { (0.08, 0.2, 0.5, 0.42) };
+                sources.push(boxed(tr("Alertas", "Alerts"), SourceKind::TwitchAlerts(Default::default()), alerts));
+                let chat = if tall { (0.06, 0.4, 0.88, 0.36) } else { (0.68, 0.06, 0.29, 0.8) };
+                sources.push(boxed("Chat", SourceKind::ChatFeed(Default::default()), chat));
+                let mut song = LowerThird::now_playing();
+                song.size = (song.size * k).round().max(16.0);
+                let playing = if tall { (0.06, 0.8, 0.88, 0.1) } else { (0.04, 0.7, 0.6, 0.18) };
+                sources.push(boxed(tr("Ahora suena", "Now playing"), SourceKind::NowPlaying(song), playing));
             }
         }
         sources

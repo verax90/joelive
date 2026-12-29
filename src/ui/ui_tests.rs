@@ -542,6 +542,33 @@ mod countdown {
     }
 
     #[gpui_kit::test]
+    fn a_finished_countdown_switches_to_its_next_scene(cx: &mut TestAppContext) {
+        let (_, main) = open(cx);
+        main.update(cx, |m, cx| {
+            let first = m.config.active_scene;
+            m.add_scene(cx);
+            let second = m.config.active_scene;
+            m.step_scene(-1, cx);
+            assert_eq!(m.config.active_scene, first);
+            let countdown = crate::config::Countdown { then_scene: Some(second), ..Default::default() };
+            let id = m.add_source("Cuenta".into(), SourceKind::Countdown(countdown), cx);
+            let now = crate::config::now_ms();
+            // En marcha: no pasa nada todavía.
+            m.edit_countdown(id, |c| c.state = CountdownState::Running { ends_at_ms: now + 60_000 }, cx);
+            m.tick(cx);
+            assert_eq!(m.config.active_scene, first);
+            // Llega a cero: a la siguiente escena, una sola vez.
+            m.edit_countdown(id, |c| c.state = CountdownState::Running { ends_at_ms: now.saturating_sub(10) }, cx);
+            m.tick(cx);
+            assert_eq!(m.config.active_scene, second, "al terminar pasa a la escena elegida");
+            m.step_scene(-1, cx);
+            m.tick(cx);
+            assert_eq!(m.config.active_scene, first, "volver a mano no la dispara otra vez");
+        });
+        main.update(cx, |m, _| m.engine.shutdown());
+    }
+
+    #[gpui_kit::test]
     fn countdown_starts_and_resets_when_shown(cx: &mut TestAppContext) {
         let (_, main) = open(cx);
         main.update(cx, |m, cx| {
