@@ -265,6 +265,33 @@ pub mod palette {
     }
 }
 
+static VEIL: std::sync::OnceLock<gpui::Hsla> = std::sync::OnceLock::new();
+/// Diálogos abiertos que no oscurecen lo de detrás (el editor de una fuente).
+static BARE_DIALOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Mientras vive, el diálogo abierto no lleva velo.
+pub struct BareDialog;
+
+impl BareDialog {
+    pub fn new() -> Self {
+        BARE_DIALOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for BareDialog {
+    fn drop(&mut self) {
+        BARE_DIALOGS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// El color del velo de detrás de un diálogo, si toca pintarlo.
+pub fn dialog_veil(window: &mut Window, cx: &mut App) -> Option<gpui::Hsla> {
+    let bare = BARE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed) > 0;
+    use gpui_kit::component::WindowExt as _;
+    (window.has_active_dialog(cx) && !bare).then(|| VEIL.get().copied()).flatten()
+}
+
 fn apply_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |t| {
@@ -297,6 +324,10 @@ fn apply_theme(cx: &mut App) {
         t.danger_hover = rgb(0xFF5A6A).into();
         t.danger_active = rgb(0xE5303F).into();
         t.slider_bar = palette::accent();
+        // El velo de los diálogos lo pinta la ventana (ver `dialog_veil`): el del kit
+        // cubre también el margen de la sombra y se ve un rectángulo más grande que la app.
+        VEIL.get_or_init(|| t.overlay);
+        t.overlay = gpui::transparent_black();
         t.radius = px(6.);
         t.radius_lg = px(10.);
         t.font_size = px(13.);

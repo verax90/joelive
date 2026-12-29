@@ -2567,6 +2567,8 @@ impl Render for Shell {
                             })),
                     ),
             )
+            // El velo de los diálogos, dentro del marco de la ventana.
+            .children(super::dialog_veil(window, cx).map(|veil| div().absolute().inset_0().bg(veil)))
             .into_any_element()
     }
 }

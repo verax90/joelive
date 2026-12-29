@@ -413,6 +413,8 @@ struct SourceEditor {
     crop: Option<[Entity<InputState>; 4]>,
     opacity: Entity<SliderState>,
     countdown: Option<CountdownFields>,
+    /// Este diálogo no oscurece el preview.
+    _bare: super::BareDialog,
     browser: Option<BrowserFields>,
     effects: Option<EffectsFields>,
     /// Pantallas entre las que elegir (fuente de pantalla); `None` mientras se buscan.
@@ -818,6 +820,7 @@ impl SourceEditor {
             crop,
             opacity,
             countdown,
+            _bare: super::BareDialog::new(),
             browser,
             effects,
             screens: None,
