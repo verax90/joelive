@@ -421,6 +421,11 @@ pub fn run(args: &[String]) -> i32 {
                 ..Default::default()
             }));
         }
+        // `--builtin-sound N`: el sonido de serie N de la botonera, al segundo.
+        if i == 1 && let Some(n) = arg_value(args, "--builtin-sound").and_then(|n| n.parse::<usize>().ok()) {
+            let path = crate::engine::sounds::builtin_files().ok().and_then(|paths| paths.get(n).cloned());
+            println!("sonido de serie {n}: {:?}", path.as_ref().map(|p| engine.play_sound(p, 0.8).map_err(|e| e.to_string())));
+        }
         if i == 1 && flag(args, "--alert-sound") {
             if let Err(e) = engine.play_alert_sound("", 0.8, true) {
                 println!("sonido de alerta: {e:#}");

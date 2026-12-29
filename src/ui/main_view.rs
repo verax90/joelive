@@ -1035,6 +1035,25 @@ impl MainView {
         .detach();
     }
 
+    /// Añade a la botonera los sonidos de serie que falten.
+    #[cfg(target_os = "linux")]
+    pub fn add_builtin_sounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = match crate::engine::sounds::builtin_files() {
+            Ok(paths) => paths,
+            Err(error) => {
+                let title = tr("No se pudieron añadir los sonidos", "Couldn't add the sounds");
+                window.push_notification(Notification::error(format!("{error:#}")).title(title), cx);
+                return;
+            }
+        };
+        for (path, (_, es, en, _)) in paths.into_iter().zip(crate::engine::sounds::BUILTIN) {
+            if !self.config.soundboard.iter().any(|s| s.path == path) {
+                self.config.soundboard.push(crate::config::Sound { id: crate::config::new_id(), name: tr(es, en).into(), path, ..Default::default() });
+            }
+        }
+        self.settings_changed(cx);
+    }
+
     pub fn play_sound(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sound) = self.config.soundboard.iter().find(|s| s.id == id) else { return };
         if let Err(error) = self.engine.play_sound(&sound.path, sound.volume) {
@@ -4689,6 +4708,17 @@ impl Dock {
                         _m.install_sound_shortcuts(_window, _cx);
                     })),
                 )
+                .child(
+                    tool(
+                        "sound-builtin",
+                        lucide("music"),
+                        tr("Añadir los de serie: bocina, redoble, aplausos…", "Add the built-in ones: air horn, drum roll, applause…"),
+                    )
+                    .on_click(on(main, |_m, _: &ClickEvent, _window, _cx| {
+                        #[cfg(target_os = "linux")]
+                        _m.add_builtin_sounds(_window, _cx);
+                    })),
+                )
             })
             .child(
                 tool("sound-add", IconName::Plus, tr("Añadir sonidos", "Add sounds"))
@@ -4701,6 +4731,17 @@ impl Dock {
                     "Add short sounds (MP3, WAV, OGG…) with + and play them during the stream.",
                 )),
             )
+            .when(cfg!(target_os = "linux"), |el| {
+                el.child(
+                    Button::new("sound-builtin-empty")
+                        .small()
+                        .label(tr("Añadir los de serie", "Add the built-in ones"))
+                        .on_click(on(main, |_m, _: &ClickEvent, _window, _cx| {
+                            #[cfg(target_os = "linux")]
+                            _m.add_builtin_sounds(_window, _cx);
+                        })),
+                )
+            })
         } else {
             let buttons = m.config.soundboard.iter().enumerate().map(|(ix, sound)| {
                 let id = sound.id;

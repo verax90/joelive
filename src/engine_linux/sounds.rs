@@ -238,6 +238,40 @@ mod tests {
 
 /// El sonido de alerta de Joelive: dos notas de campana. Se genera la primera
 /// vez en la caché del usuario (reproducir pide un archivo).
+/// Los sonidos de serie de la botonera (los mismos de stream.joedoe.dev/botonera,
+/// grabados de su sintetizador): id, nombre en español y en inglés, y el OGG.
+pub const BUILTIN: [(&str, &str, &str, &[u8]); 8] = [
+    ("airhorn", "Bocina", "Air horn", include_bytes!("../../resources/sounds/airhorn.ogg")),
+    ("rimshot", "Ba-dum-tss", "Ba-dum-tss", include_bytes!("../../resources/sounds/rimshot.ogg")),
+    ("drumroll", "Redoble", "Drum roll", include_bytes!("../../resources/sounds/drumroll.ogg")),
+    ("applause", "Aplausos", "Applause", include_bytes!("../../resources/sounds/applause.ogg")),
+    ("coin", "Moneda", "Coin", include_bytes!("../../resources/sounds/coin.ogg")),
+    ("error", "Error", "Wrong", include_bytes!("../../resources/sounds/error.ogg")),
+    ("laser", "Láser", "Laser", include_bytes!("../../resources/sounds/laser.ogg")),
+    ("siren", "Sirena", "Siren", include_bytes!("../../resources/sounds/siren.ogg")),
+];
+
+/// Deja los sonidos de serie en la carpeta de datos (la botonera reproduce
+/// archivos) y devuelve la ruta de cada uno, en el orden de [`BUILTIN`].
+pub fn builtin_files() -> Result<Vec<String>> {
+    let dir = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("joelive/sounds");
+    std::fs::create_dir_all(&dir)?;
+    BUILTIN
+        .iter()
+        .map(|(id, _, _, ogg)| {
+            let path = dir.join(format!("{id}.ogg"));
+            if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(ogg.len() as u64) {
+                std::fs::write(&path, ogg)?;
+            }
+            Ok(path.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 pub fn default_alert() -> Result<String> {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
