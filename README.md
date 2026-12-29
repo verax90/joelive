@@ -25,6 +25,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 - **Ready-made scenes**: "Starting soon" with a countdown, "Be right back" with the chat, and "Stream ended", from the + button of Scenes.
 - **Effects for any picture source**: chroma key, blurred or removed camera background, brightness, contrast, saturation, temperature, sharpness, vignette, mirror, round shapes with border (plain or with a turning light) and shadow, and looks such as cinema, warm, cool, VHS, pixel or glitch.
 - **Music visualizer** that follows what's playing on the stream.
+- **Now playing**: the song from Spotify, the browser or any player on your computer, with no accounts or outside services.
 - **Replays** of the last 5 to 30 seconds, at normal speed or in slow motion, and optionally saved as a clip.
 - **Web pages as a source**: alerts, widgets and overlays from StreamElements or any URL or local HTML file, with a transparent background and your own CSS. The page is drawn by WebKitGTK in a separate process; its sound goes straight into the stream mix, through an audio output of its own, and not to your speakers.
 - **Recording** to MP4, with or without streaming, in its own quality (or the same as the stream).
@@ -43,7 +44,7 @@ Joelive is a fork of Midulive with its own Linux engine: PipeWire and the deskto
 On Ubuntu 24.04 or later, with Wayland and PipeWire:
 
 ```sh
-sudo apt install ./joelive_0.1.10_amd64.deb
+sudo apt install ./joelive_0.1.11_amd64.deb
 ```
 
 Video is encoded on the GPU through VA-API (Intel and AMD) and on the CPU with x264 when that isn't available. Very recent Intel GPUs may need a newer `intel-media-va-driver` than the one in Ubuntu 24.04.
