@@ -4039,6 +4039,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Browser(_) => lucide("globe"),
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
         SourceKind::LowerThird(_) => lucide("id-card"),
+        SourceKind::NowPlaying(_) => lucide("music"),
         SourceKind::Visualizer(_) => lucide("audio-lines"),
         SourceKind::Replay(_) => lucide("rewind"),
     }
@@ -4128,6 +4129,7 @@ impl Dock {
                     .item(item(tr("Rótulo", "Lower third"), lucide("id-card"), dialogs::NewSource::LowerThird))
                     .when(cfg!(target_os = "linux"), |menu| {
                         menu.item(item(tr("Visualizador de música", "Music visualizer"), lucide("audio-lines"), dialogs::NewSource::Visualizer))
+                            .item(item(tr("Ahora suena", "Now playing"), lucide("music"), dialogs::NewSource::NowPlaying))
                             .item(item(tr("Repetición", "Replay"), lucide("rewind"), dialogs::NewSource::Replay))
                     })
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))

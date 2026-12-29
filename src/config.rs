@@ -903,6 +903,9 @@ pub enum SourceKind {
     /// «Rótulo»: título y subtítulo que entran deslizándose al mostrarlo y
     /// salen al ocultarlo.
     LowerThird(LowerThird),
+    /// «Ahora suena»: la canción del reproductor del escritorio, con el aspecto
+    /// de un rótulo (su título y subtítulo no se usan).
+    NowPlaying(LowerThird),
     /// «Visualizador»: barras que se mueven con lo que suena en el directo.
     Visualizer(Visualizer),
     /// «Repetición»: los últimos segundos del directo, cuando se piden.
@@ -969,6 +972,25 @@ impl Visualizer {
 impl Default for Visualizer {
     fn default() -> Self {
         Self { style: VisualizerStyle::Bars, bars: 48, rgb: 0x7C6CFF, end_rgb: 0xFF5CA8 }
+    }
+}
+
+/// Lo que suena en el reproductor del escritorio.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+}
+
+impl LowerThird {
+    /// El aspecto de «Ahora suena» recién añadida: algo más pequeña que un rótulo.
+    pub fn now_playing() -> Self {
+        Self { title: String::new(), subtitle: String::new(), size: 36.0, ..Self::default() }
+    }
+
+    /// El rótulo de una canción, con este aspecto.
+    pub fn with_track(&self, track: &Track) -> Self {
+        Self { title: format!("♪ {}", track.title), subtitle: track.artist.clone(), ..self.clone() }
     }
 }
 
@@ -1538,6 +1560,7 @@ impl SourceKind {
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
                 | SourceKind::LowerThird(_)
+                | SourceKind::NowPlaying(_)
                 | SourceKind::Visualizer(_)
                 | SourceKind::Replay(_)
         )
@@ -1577,6 +1600,7 @@ impl SourceKind {
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
             SourceKind::LowerThird(_) => tr("Rótulo", "Lower third"),
+            SourceKind::NowPlaying(_) => tr("Ahora suena", "Now playing"),
             SourceKind::Visualizer(_) => tr("Visualizador", "Visualizer"),
             SourceKind::Replay(_) => tr("Repetición", "Replay"),
         }
@@ -1873,7 +1897,7 @@ impl Source {
             SourceKind::ChatFeed(_) => chat_feed_rect(cw, ch),
             SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
             // Abajo a la izquierda; la tarjeta se pega a su esquina inferior izquierda.
-            SourceKind::LowerThird(_) => {
+            SourceKind::LowerThird(_) | SourceKind::NowPlaying(_) => {
                 let k = ch / 1080.0;
                 let (w, h) = ((cw * 0.5).round(), (200.0 * k).round());
                 ((64.0 * k).round(), (ch - h - 72.0 * k).round(), w, h)
@@ -2456,7 +2480,7 @@ impl Config {
                         let durations = TwitchAlertStyle::DURATION_SECS;
                         style.duration_secs = style.duration_secs.clamp(*durations.start(), *durations.end());
                     }
-                    SourceKind::LowerThird(l) => {
+                    SourceKind::LowerThird(l) | SourceKind::NowPlaying(l) => {
                         let default = LowerThird::default();
                         l.size = finite_clamp(l.size, default.size, 8.0, 400.0);
                         l.bg_opacity = finite_clamp(l.bg_opacity, default.bg_opacity, 0.0, 1.0);

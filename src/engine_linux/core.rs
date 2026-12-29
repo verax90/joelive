@@ -358,6 +358,8 @@ pub struct Frames {
     pub messages: Arc<Vec<crate::config::ChatMessage>>,
     /// Se está emitiendo o grabando: los mensajes de ejemplo no salen.
     pub live: bool,
+    /// La canción del reproductor, si alguna fuente «Ahora suena» lo pide.
+    pub now_playing: Option<crate::config::Track>,
     /// Lo que suena, si alguna fuente «Visualizador» lo pide.
     pub spectrum: Option<super::spectrum::Levels>,
     /// La repetición en marcha y su opacidad, para las fuentes «Repetición».
@@ -1305,6 +1307,7 @@ impl Engine {
             let mut last_adapt = Instant::now();
             let mut last_tick = None;
             let mut spectrum: Option<(Spectrum, Instant)> = None;
+            let mut player: Option<super::now_playing::Watch> = None;
             let mut samples = Vec::new();
             let mut window = Instant::now();
             loop {
@@ -1351,6 +1354,12 @@ impl Engine {
                     inner.mixer.recent(&mut samples);
                     spectrum.update(&samples, super::audio::SAMPLE_RATE, secs)
                 });
+                // Sólo se pregunta al reproductor con un «Ahora suena» a la vista.
+                let wants_song = scene.sources.iter().any(|s| shown(s, vertical.is_some()) && matches!(s.kind, SourceKind::NowPlaying(_)));
+                if !wants_song {
+                    player = None;
+                }
+                let song = wants_song.then(|| player.get_or_insert_with(super::now_playing::Watch::start).latest()).flatten();
                 let replay = {
                     let mut current = inner.replay.lock();
                     if current.as_ref().is_some_and(Replay::ended) {
@@ -1388,6 +1397,7 @@ impl Engine {
                     alert: inner.alert.lock().shown(Instant::now()).filter(|a| !a.message.test || session.is_none()),
                     messages: inner.chat_messages.lock().clone(),
                     live: session.is_some(),
+                    now_playing: song,
                 };
                 // La imagen o el vídeo de la alerta dura lo que ella a la vista.
                 {

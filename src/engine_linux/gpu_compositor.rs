@@ -302,6 +302,8 @@ pub struct GpuCompositor {
     feeds: HashMap<(u64, Canvas), Feed>,
     /// Estado de cada rótulo, por id y lienzo (en cada uno se muestra u oculta aparte).
     thirds: HashMap<(u64, Canvas), Third>,
+    /// La última canción pintada por cada fuente «Ahora suena».
+    songs: HashMap<u64, crate::config::Track>,
     /// `JOELIVE_TIMINGS=1`: tiempo medio de cada fase, cada segundo.
     timings: Option<Timings>,
 }
@@ -458,6 +460,7 @@ impl GpuCompositor {
             native_sizes: HashMap::new(),
             feeds: HashMap::new(),
             thirds: HashMap::new(),
+            songs: HashMap::new(),
             adapter: info.name.clone(),
             timings: std::env::var_os("JOELIVE_TIMINGS").map(|_| Timings::default()),
         };
@@ -765,12 +768,12 @@ impl GpuCompositor {
     /// El rótulo, pegado abajo a la izquierda de su caja: entra deslizándose
     /// desde la izquierda al mostrarlo y sale por donde vino al ocultarlo.
     fn lower_third_quads(
-        &mut self, (id, canvas): (u64, Canvas), l: &crate::config::LowerThird, layout: &crate::config::Layout, opacity: f32,
+        &mut self, (id, canvas): (u64, Canvas), l: &crate::config::LowerThird, layout: &crate::config::Layout, visible: bool, opacity: f32,
         (cw, ch): (f32, f32), quads: &mut Vec<(Quad, TexKey)>,
     ) {
         let now = std::time::Instant::now();
-        let third = self.thirds.entry((id, canvas)).or_insert_with(|| Third::new(layout.visible, now));
-        third.set(layout.visible, now);
+        let third = self.thirds.entry((id, canvas)).or_insert_with(|| Third::new(visible, now));
+        third.set(visible, now);
         let progress = third.progress(now);
         let drawn = format!("{l:?}");
         if third.drawn != drawn {
@@ -821,7 +824,21 @@ impl GpuCompositor {
             let layout = source.layout(canvas);
             if let SourceKind::LowerThird(l) = &source.kind {
                 // Se sigue pintando oculto mientras sale.
-                self.lower_third_quads((source.id, canvas), l, &layout, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
+                self.lower_third_quads((source.id, canvas), l, &layout, layout.visible, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
+                continue;
+            }
+            if let SourceKind::NowPlaying(style) = &source.kind {
+                // Sin directo ni grabación, una de ejemplo: se ve dónde y cómo queda.
+                let sample = || crate::config::Track { title: crate::i18n::tr("Título de la canción", "Song title").into(), artist: crate::i18n::tr("Artista", "Artist").into() };
+                let track = frames.now_playing.clone().or_else(|| (!frames.live).then(sample));
+                if let Some(track) = &track {
+                    self.songs.insert(source.id, track.clone());
+                }
+                // Al parar la música se va con la última canción puesta.
+                let Some(last) = self.songs.get(&source.id) else { continue };
+                let third = style.with_track(last);
+                let visible = layout.visible && track.is_some();
+                self.lower_third_quads((source.id, canvas), &third, &layout, visible, source.opacity.clamp(0.0, 1.0), (cw, ch), &mut quads);
                 continue;
             }
             if !layout.visible {

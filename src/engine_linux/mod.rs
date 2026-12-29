@@ -32,6 +32,7 @@ pub mod replay;
 pub mod rtmp;
 pub mod segment;
 pub mod sounds;
+pub mod now_playing;
 pub mod spectrum;
 pub mod sys;
 pub mod text;

@@ -209,6 +209,13 @@ pub fn run(args: &[String]) -> i32 {
     if flag(args, "--system-audio") {
         config.audio.system_enabled = true;
     }
+    // `--now-playing`: una fuente «Ahora suena» (lee el reproductor que haya en el bus).
+    if flag(args, "--now-playing") {
+        let kind = SourceKind::NowPlaying(crate::config::LowerThird::now_playing());
+        let mut source = Source::new("Ahora suena", kind, canvas);
+        (source.x, source.y, source.w, source.h) = (40.0, height as f32 * 0.6, width as f32 * 0.7, height as f32 * 0.3);
+        scene.sources.push(source);
+    }
     // `--alert-media ARCHIVO`: una fuente de alertas con esa imagen o vídeo, y una alerta al segundo.
     let alert_media = arg_value(args, "--alert-media");
     if let Some(path) = &alert_media {

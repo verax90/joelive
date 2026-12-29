@@ -38,6 +38,7 @@ pub enum NewSource {
     Color,
     Countdown,
     LowerThird,
+    NowPlaying,
     Visualizer,
     Replay,
     ChatFeed,
@@ -75,6 +76,11 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::LowerThird => {
             let kind = SourceKind::LowerThird(crate::config::LowerThird::default());
             let id = m.add_source(tr("Rótulo", "Lower third").into(), kind, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::NowPlaying => {
+            let kind = SourceKind::NowPlaying(crate::config::LowerThird::now_playing());
+            let id = m.add_source(tr("Ahora suena", "Now playing").into(), kind, cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Replay => {
@@ -662,6 +668,10 @@ impl SourceEditor {
                 font_size = Some(field(format!("{:.0}", l.size), tr("Tamaño", "Size"), cx));
                 color = Some(field(format!("#{:06X}", l.accent_rgb), "#RRGGBB", cx));
             }
+            SourceKind::NowPlaying(l) => {
+                font_size = Some(field(format!("{:.0}", l.size), tr("Tamaño", "Size"), cx));
+                color = Some(field(format!("#{:06X}", l.accent_rgb), "#RRGGBB", cx));
+            }
             SourceKind::Visualizer(v) => {
                 color = Some(field(format!("#{:06X}", v.rgb), "#RRGGBB", cx));
                 end_color = Some(field(format!("#{:06X}", v.end_rgb), "#RRGGBB", cx));
@@ -903,7 +913,7 @@ impl SourceEditor {
                                 *rgb = c;
                             }
                         }
-                        SourceKind::LowerThird(l) => {
+                        SourceKind::LowerThird(l) | SourceKind::NowPlaying(l) => {
                             if let Some(text) = text {
                                 l.title = text;
                             }
@@ -2294,6 +2304,19 @@ impl Render for SourceEditor {
             .child(row(tr("Nombre", "Name"), Input::new(&self.name), app))
             .children(device_row)
             .children(modes_row)
+            .children(matches!(kind, Some(SourceKind::NowPlaying(_))).then(|| {
+                row(
+                    "",
+                    hint(
+                        tr(
+                            "Enseña la canción de Spotify, el navegador o cualquier reproductor del equipo, y se esconde cuando no suena nada. Sin directo ni grabación se ve una de ejemplo.",
+                            "Shows the song from Spotify, the browser or any player on this computer, and hides when nothing plays. A sample shows while not streaming or recording.",
+                        ),
+                        app,
+                    ),
+                    app,
+                )
+            }))
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
